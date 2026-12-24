@@ -13,14 +13,14 @@ struct RouterPage: View {
     var body: some View {
         FlightPage(title: "OpenRouter", id: "router.done", close: close) {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Pick your own models").font(.title.weight(.bold)).tracking(-0.8).accessibilityAddTraits(.isHeader)
+                Text("Pick your own models").font(FlightFont.serif(32)).tracking(-0.4).accessibilityAddTraits(.isHeader)
                 Text("No ChatGPT plan needed. Experimental.")
                     .foregroundStyle(FlightPalette.detail).lineSpacing(3)
             }
-            .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 6)
+            .fixedSize(horizontal: false, vertical: true)
             FlightSection {
-                FlightRow(title: "Pay as you go", note: "About 7¢ a request, 22¢ an hour. $1 to start", icon: "creditcard.fill", hue: .mint)
-                FlightRow(title: "What is shared", note: "ElevenLabs hears you. Your model sees the screen", icon: "eye.fill", hue: .lilac)
+                FlightRow(title: "Pay as you go", note: "About 7¢ a request, 22¢ an hour. $1 to start")
+                FlightRow(title: "What is shared", note: "ElevenLabs hears you. Your model sees the screen")
             }
         } bottom: {
             VStack(spacing: 6) {
@@ -32,7 +32,7 @@ struct RouterPage: View {
                 Button(checking ? "Checking…" : "Paste a key instead", action: add).buttonStyle(FlightTextButton()).disabled(checking)
                     .accessibilityIdentifier("router.paste")
             }
-            .frame(maxWidth: 370).frame(maxWidth: .infinity).padding(.horizontal, 22).padding(.top, 8).padding(.bottom, 6)
+            .frame(maxWidth: 370).frame(maxWidth: .infinity).padding(.horizontal, 24).padding(.top, 8).padding(.bottom, 6)
         }
     }
     private func add() {

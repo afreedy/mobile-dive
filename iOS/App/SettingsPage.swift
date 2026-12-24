@@ -3,21 +3,21 @@ import SwiftUI
 import UserNotifications
 
 /// What to do once the page has closed. Setup needs the screen to itself.
-enum SettingsStep { case signIn, router, pair, test, check, guide, forget }
+enum SettingsStep { case signIn, plan, router, pair, test, check, guide, forget }
 
 enum ActionButton {
-    static let steps = "In iPhone Settings, open Action Button, swipe to Controls and choose Mobile Dive. Press it from any app to start a call and again to end it. You can also say “Hey Siri, start Mobile Dive.”"
+    static let steps = "In iPhone Settings, open Action Button, swipe to Controls and choose Kestrel. Press it from any app to start a call and again to end it. You can also say “Hey Siri, start Kestrel.”"
 }
 
 enum ControlButton {
-    static let steps = "Open Control Center, tap +, then Add a Control and choose Mobile Dive. Press it from any app, choose Share Entire Screen and start talking. Press it again to end the call."
+    static let steps = "Open Control Center, tap +, then Add a Control and choose Kestrel. Press it from any app and start talking. Press it again to end the call."
 }
 
 /// How answers sound. Kept on this phone.
 enum SpeechChoice {
-    static let speaks = "flight.speaks", better = "flight.betterVoice", listens = "flight.listensWhileSpeaking"
+    static let speaks = "flight.speaks", speaker = "flight.speaker", strikes = "flight.voiceStrikes", listens = "flight.listensWhileSpeaking"
     static var aloud: Bool { UserDefaults.standard.bool(forKey: speaks) }
-    /// The microphone stays open while Mobile Dive speaks.
+    /// The microphone stays open while Kestrel speaks.
     static var open: Bool { UserDefaults.standard.object(forKey: listens) as? Bool ?? true }
 }
 
@@ -27,6 +27,7 @@ struct SettingsPage: View {
     let canSignIn: Bool
     let brain: Brain
     let use: (Brain) -> Void
+    let changed: () -> Void
     let go: (SettingsStep) -> Void
     let signOut: () -> Void
     let close: () -> Void
@@ -34,7 +35,9 @@ struct SettingsPage: View {
     @State private var microphone = AVAudioApplication.shared.recordPermission
     @State private var alerts: UNAuthorizationStatus?
     @State private var choosing = false
+    @State private var helping = false
     @State private var mix = RouterSetup.saved
+    @AppStorage(SharePanel.key) private var presses = true
     @AppStorage(ControlVPN.key) private var switchVPN = ControlVPN.defaultValue
     /// iOS hasn't asked yet, or hasn't said.
     private var unknown: Bool { alerts == nil || alerts == .notDetermined }
@@ -43,66 +46,69 @@ struct SettingsPage: View {
         FlightPage(title: "Settings", close: close) {
             SettingsSummary(paired: paired, signedIn: signedIn, muted: microphone == .denied, brain: brain)
             FlightSection {
-                Status(title: "This iPhone", icon: "iphone", hue: .sky, state: paired ? "Paired" : "Pair", good: paired,
+                Status(title: "This iPhone", state: paired ? "Paired" : "Pair", good: paired,
                     id: "settings.pair") { go(.pair) }
                 Button { choosing = true } label: {
-                    FlightRow(title: "Your AI", note: "\(brain.routed ? "Your own mix with \(mix.hands.name)" : "Skydive by OpenAI")", icon: "sparkles", hue: .lilac) { RowArrow() }
+                    FlightRow(title: "Your AI", note: "\(brain == .plan ? "Plans with \(brain.account)" : brain.routed ? "Your own mix with \(mix.hands.name)" : "Skydive by OpenAI")") { RowArrow() }
                 }
                 .buttonStyle(RowButton()).accessibilityIdentifier("settings.brain")
-                Status(title: LocalizedStringKey(brain.account), icon: "person.fill", hue: .mint, state: signedIn ? "Connected" : "Connect", good: signedIn,
+                Status(title: LocalizedStringKey(brain.account), state: signedIn ? "Connected" : "Connect", good: signedIn,
                     id: "account") { go(canSignIn ? .signIn : paired ? .guide : .pair) }
-                Status(title: "Microphone", note: microphone == .undetermined ? "iOS asks when you start your first call" : nil,
-                    icon: "mic.fill", hue: .rose, state: microphone == .granted ? "On" : microphone == .denied ? "Turn on" : nil,
+                Status(title: "Microphone", note: microphone == .undetermined ? "iOS asks when you start your first call" : nil, state: microphone == .granted ? "On" : microphone == .denied ? "Turn on" : nil,
                     good: microphone == .granted ? true : microphone == .denied ? false : nil, leaves: true, id: "settings.mic",
                     action: AppSettings.open)
                 Status(title: "Notifications", note: "So \(brain.name) can ask you things while you use other apps",
-                    icon: "bell.fill", hue: .lilac,
                     state: alerts == .authorized ? "On" : unknown ? nil : "Turn on",
                     good: alerts == .authorized ? true : unknown ? nil : false, leaves: true, id: "notifications",
                     action: AppSettings.notifications)
             }
             SettingsVoice()
-            FlightSection {
-                KeyboardChoice()
+            FlightSection(title: "Starting and stopping") {
+                Switch(title: "Share the screen for me", note: "Kestrel presses Share Entire Screen when a call starts", on: $presses)
+                    .accessibilityIdentifier("flight.press")
+                StayChoice(brain: brain)
                 DisclosureGroup { Text(ActionButton.steps) } label: {
-                    FlightRow(title: "Action button", note: "Start a call with one press", icon: "button.programmable", hue: .sky)
+                    FlightRow(title: "Action button", note: "Start a call with one press")
                 }
                 .disclosureGroupStyle(FlightDisclosure()).accessibilityIdentifier("flight.action")
                 DisclosureGroup { Text(ControlButton.steps) } label: {
-                    FlightRow(title: "Control Center", note: "Start a call without leaving your app", icon: "switch.2", hue: .lilac)
+                    FlightRow(title: "Control Center", note: "Start a call without leaving your app")
                 }
                 .disclosureGroupStyle(FlightDisclosure()).accessibilityIdentifier("flight.control")
-                Switch(title: "Replace another VPN", note: "For calls from Control Center", icon: "network", hue: .mint, on: $switchVPN)
+                Switch(title: "Replace another VPN", note: "For calls from Control Center", on: $switchVPN)
+                KeyboardChoice()
             }
             if paired {
                 FlightSection(title: "Something not working?",
                     footer: "Checks use a local VPN that may disconnect another VPN. No screen sharing or call.") {
-                    Step(title: "Check connection", note: "See if this iPhone can be controlled", icon: "antenna.radiowaves.left.and.right",
-                        hue: .sky, id: "check") { go(.check) }
-                    Step(title: "Test one tap", note: "Watch Mobile Dive tap a target", icon: "hand.tap.fill", hue: .lilac, id: "test") { go(.test) }
-                    Step(title: "Pair again", note: "If iOS stopped accepting this pairing", icon: "link", hue: .mint, id: "settings.repair") { go(.pair) }
-                    Step(title: "Setup guide", note: "Go through setup from the start", icon: "list.bullet", hue: .rose, id: "guide") { go(.guide) }
-                    Outside(title: "Fix a problem", note: "Look up a code such as MD-31", icon: "wrench.and.screwdriver.fill", hue: .sky,
+                    Step(title: "Check connection", note: "See if this iPhone can be controlled", id: "check") { go(.check) }
+                    Step(title: "Test one tap", note: "Watch Kestrel tap a target", id: "test") { go(.test) }
+                    Step(title: "Pair again", note: "If iOS stopped accepting this pairing", id: "settings.repair") { go(.pair) }
+                    Step(title: "Setup guide", note: "Go through setup from the start", id: "guide") { go(.guide) }
+                    Outside(title: "Fix a problem", note: "Look up a code such as MD-31",
                         link: FlightFault.guide)
                 }
             } else {
                 FlightSection(title: "Something not working?") {
-                    Step(title: "Setup guide", note: "Go through setup from the start", icon: "list.bullet", hue: .rose, id: "guide") { go(.guide) }
-                    Outside(title: "Fix a problem", note: "Look up a code such as MD-31", icon: "wrench.and.screwdriver.fill", hue: .sky,
+                    Step(title: "Setup guide", note: "Go through setup from the start", id: "guide") { go(.guide) }
+                    Outside(title: "Fix a problem", note: "Look up a code such as MD-31",
                         link: FlightFault.guide)
                 }
             }
             SettingsPrivacy(paired: paired, signedIn: signedIn, brain: brain, forget: { go(.forget) }, signOut: signOut)
             FlightSection(title: "About") {
-                Outside(title: "GitHub", note: "PallavAg/mobile-dive", icon: "chevron.left.forwardslash.chevron.right", hue: .sky,
-                    link: URL(string: "https://github.com/PallavAg/mobile-dive")!)
-                Outside(title: "X", note: "@pallavmac", icon: "at", hue: .lilac, link: URL(string: "https://x.com/pallavmac")!)
+                Button { helping = true } label: { FlightRow(title: "How it works") { RowArrow() } }
+                    .buttonStyle(RowButton()).accessibilityIdentifier("flight.help")
+                Outside(title: "Built on Mobile Dive", note: "PallavAg on GitHub", link: URL(string: "https://github.com/PallavAg/mobile-dive")!)
+                Outside(title: "The bird", note: "American Kestrel by Andy Reago & Chrissy McClarren, CC BY 2.0. Cut out and animated.",
+                    link: URL(string: "https://commons.wikimedia.org/wiki/File:American_Kestrel_(32312986168).jpg")!)
             }
-            Text("Mobile Dive \(Bundle.main.version)").font(.footnote).foregroundStyle(FlightPalette.detail)
+            Text("Kestrel \(Bundle.main.version)").font(.footnote).foregroundStyle(FlightPalette.detail)
                 .frame(maxWidth: .infinity).textSelection(.enabled)
         }
+        .sheet(isPresented: $helping) { HelpPage { helping = false } }
         .sheet(isPresented: $choosing, onDismiss: { mix = .saved }) {
-            YourAIPage(brain: brain, use: use) { choosing = false }
+            YourAIPage(brain: brain, use: use, signIn: { choosing = false; go(.plan) }, changed: changed) { choosing = false }
         }
         .task(id: scene) {
             guard scene == .active else { return }
@@ -118,22 +124,29 @@ private struct SettingsSummary: View {
     let signedIn: Bool
     let muted: Bool
     let brain: Brain
-    private var words: (title: LocalizedStringKey, note: LocalizedStringKey) {
-        if !paired { return ("Set up this iPhone", "Pair it on Wi-Fi, then connect \(brain.account).") }
-        if !signedIn { return ("Almost ready", "Connect \(brain.account) to start talking.") }
-        if muted { return ("\(brain.name) can’t hear you", "Turn on the microphone to start talking.") }
-        return ("Ready to go", "Start a call and say what you need.")
+    private var words: LocalizedStringKey {
+        if !paired { return "Pair this iPhone first" }
+        if !signedIn { return "Connect \(brain.account) to start talking" }
+        return muted ? "The microphone is off" : "Ready to go"
     }
     var body: some View {
-        HStack(spacing: 16) {
-            FlightCloud(symbol: paired && signedIn && !muted ? "checkmark" : nil, paused: true).frame(width: 74, height: 74)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(words.title).font(.title2.weight(.bold)).tracking(-0.6).accessibilityAddTraits(.isHeader)
-                Text(words.note).font(.subheadline).foregroundStyle(FlightPalette.detail)
+        Text(words).font(FlightFont.serif(32)).tracking(-0.4).fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// How long the screen stays shared once nothing is asked. iOS wants a yes for
+/// every new session, so a longer one means fewer of those.
+private struct StayChoice: View {
+    let brain: Brain
+    @AppStorage(QuietLimit.key) private var minutes = -1
+    var body: some View {
+        FlightRow(title: "Stay on between requests", note: "Starting again takes a few seconds") {
+            Picker("Stay on between requests", selection: Binding(get: { QuietLimit.minutes(minutes, brain) }, set: { minutes = $0 })) {
+                ForEach([2, 5, 15, 30, 60], id: \.self) { Text("\($0) min").tag($0) }
+                Text("Until I stop it").tag(0)
             }
-            .fixedSize(horizontal: false, vertical: true)
+            .labelsHidden().tint(FlightPalette.action).accessibilityIdentifier("flight.stay")
         }
-        .padding(.horizontal, 6).padding(.top, 4)
     }
 }
 
@@ -141,8 +154,6 @@ private struct SettingsSummary: View {
 private struct Status: View {
     let title: LocalizedStringKey
     var note: LocalizedStringKey?
-    let icon: String
-    let hue: FlightHue
     let state: LocalizedStringKey?
     /// Nil while there is nothing to say yet.
     let good: Bool?
@@ -151,14 +162,14 @@ private struct Status: View {
     let action: () -> Void
 
     private var row: some View {
-        FlightRow(title: title, note: good == true ? nil : note, icon: icon, hue: hue) {
+        FlightRow(title: title, note: good == true ? nil : note) {
             if let state {
                 HStack(spacing: 6) {
                     if good == true { Image(systemName: "checkmark.circle.fill").accessibilityHidden(true) }
                     Text(state)
                     if good == false { RowArrow(leaves: leaves) }
                 }
-                .font(.subheadline.weight(.medium)).foregroundStyle(good == true ? FlightPalette.sea : FlightPalette.action)
+                .font(.subheadline.weight(.medium)).foregroundStyle(good == true ? FlightPalette.good : FlightPalette.action)
             }
         }
     }
@@ -178,8 +189,7 @@ private struct KeyboardChoice: View {
 
     var body: some View {
         Button { choosing = true } label: {
-            FlightRow(title: "Keyboard", note: LocalizedStringKey(TypingLayout.selected(selected).name),
-                      icon: "keyboard", hue: .sky) { RowArrow() }
+            FlightRow(title: "Keyboard", note: LocalizedStringKey(TypingLayout.selected(selected).name)) { RowArrow() }
         }
         .buttonStyle(RowButton()).accessibilityIdentifier("flight.keyboard")
         .sheet(isPresented: $choosing, onDismiss: { query = "" }) {
@@ -225,7 +235,31 @@ private struct SettingsVoice: View {
         FlightSection(title: "Voice") {
             SpeakSwitch()
             if speaks {
-                Switch(title: "Listen while speaking", note: "Talk over the answers any time", icon: "ear.fill", hue: .rose, on: $listens)
+                SpeakerChoice()
+                Switch(title: "Listen while speaking", note: "Talk over the answers any time", on: $listens)
+            }
+        }
+    }
+}
+
+/// Each one says a few words when picked.
+private struct SpeakerChoice: View {
+    @Bindable private var voice = BetterVoice.shared
+    var body: some View {
+        if voice.state == .ready {
+            FlightRow(title: "Who speaks", note: LocalizedStringKey(BetterVoice.speakers.first { $0.id == voice.speaker }?.about ?? "")) {
+                Menu {
+                    Picker("Who speaks", selection: $voice.speaker) {
+                        ForEach(BetterVoice.speakers, id: \.id) { one in Text("\(one.name) · \(one.about)").tag(one.id) }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(BetterVoice.speakers.first { $0.id == voice.speaker }?.name ?? "")
+                        Image(systemName: "chevron.up.chevron.down").font(.caption2).accessibilityHidden(true)
+                    }
+                    .foregroundStyle(FlightPalette.action)
+                }
+                .accessibilityIdentifier("flight.speaker")
             }
         }
     }
@@ -236,10 +270,10 @@ struct SpeakSwitch: View {
     @AppStorage(SpeechChoice.speaks) private var speaks = false
     private let voice = BetterVoice.shared
     var body: some View {
-        Switch(title: "Speak replies", note: speaks ? LocalizedStringKey(voice.note) : "Hear the answers",
-            icon: speaks ? "speaker.wave.2.fill" : "speaker.slash.fill", hue: .mint, on: $speaks)
+        Switch(title: "Speak replies", note: speaks ? LocalizedStringKey(voice.note) : "Hear the answers", on: $speaks)
             .monospacedDigit()
             .accessibilityIdentifier("flight.speak")
+            .onChange(of: speaks) { if speaks { voice.forgive() } }
             .task(id: speaks) { if speaks { voice.get() } }
     }
 }
@@ -247,12 +281,10 @@ struct SpeakSwitch: View {
 struct Switch: View {
     let title: LocalizedStringKey
     let note: LocalizedStringKey
-    let icon: String
-    let hue: FlightHue
     @Binding var on: Bool
     var body: some View {
-        FlightRow(title: title, note: note, icon: icon, hue: hue) {
-            Toggle(title, isOn: $on).labelsHidden().tint(FlightPalette.sea)
+        FlightRow(title: title, note: note) {
+            Toggle(title, isOn: $on).labelsHidden().tint(FlightPalette.good)
         }
     }
 }
@@ -260,13 +292,11 @@ struct Switch: View {
 private struct Step: View {
     let title: LocalizedStringKey
     let note: LocalizedStringKey
-    let icon: String
-    let hue: FlightHue
     let id: String
     let action: () -> Void
     var body: some View {
         Button(action: action) {
-            FlightRow(title: title, note: note, icon: icon, hue: hue) { RowArrow() }
+            FlightRow(title: title, note: note) { RowArrow() }
         }
         .buttonStyle(RowButton()).accessibilityIdentifier("flight." + id)
     }
@@ -275,12 +305,10 @@ private struct Step: View {
 private struct Outside: View {
     let title: LocalizedStringKey
     var note: LocalizedStringKey?
-    let icon: String
-    let hue: FlightHue
     let link: URL
     var body: some View {
         Link(destination: link) {
-            FlightRow(title: title, note: note, icon: icon, hue: hue) { RowArrow(leaves: true) }
+            FlightRow(title: title, note: note) { RowArrow(leaves: true) }
         }
         .buttonStyle(RowButton())
     }
@@ -296,23 +324,23 @@ private struct SettingsPrivacy: View {
     @State private var removing = false
     var body: some View {
         FlightSection(title: "Account and privacy",
-            footer: brain.routed
-                ? "What your calls send and cost is under Your AI. Mobile Dive is an independent app."
-                : "Calls use your ChatGPT allowance. Mobile Dive is an independent app. Its experimental sign-in may appear as Codex.") {
-            Outside(title: "Privacy", note: "What is shared, and with whom", icon: "hand.raised.fill", hue: .lilac,
-                link: URL(string: "https://mobile-dive.web.app/privacy")!)
+            footer: brain != .skydive
+                ? "What your calls send and cost is under Your AI. Kestrel is an independent app."
+                : "Calls use your ChatGPT allowance. Kestrel is an independent app. Its experimental sign-in may appear as Codex.") {
+            Outside(title: "Privacy", note: "What is shared, and with whom",
+                link: URL(string: brain == .plan ? "https://github.com/afreedy/mobile-dive/blob/main/Docs/Planner.md#what-is-shared" : "https://mobile-dive.web.app/privacy")!)
             if signedIn {
                 Button { leaving = true } label: {
-                    FlightRow(title: "Sign out of \(brain.account)", icon: "rectangle.portrait.and.arrow.right", hue: .rose)
+                    FlightRow(title: "Sign out of \(brain.account)")
                 }
                 .buttonStyle(RowButton()).accessibilityIdentifier("flight.logout")
-                .confirmationDialog("Sign out of Mobile Dive?", isPresented: $leaving, titleVisibility: .visible) {
+                .confirmationDialog("Sign out of Kestrel?", isPresented: $leaving, titleVisibility: .visible) {
                     Button("Sign out", role: .destructive, action: signOut)
                 }
             }
             if paired {
                 Button { removing = true } label: {
-                    FlightRow(title: "Remove pairing", icon: "trash.fill", hue: .rose)
+                    FlightRow(title: "Remove pairing")
                 }
                 .buttonStyle(RowButton()).accessibilityIdentifier("flight.forget")
                 .confirmationDialog("Remove the pairing and local VPN?", isPresented: $removing, titleVisibility: .visible) {

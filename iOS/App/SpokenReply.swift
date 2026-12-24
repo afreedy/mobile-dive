@@ -99,10 +99,28 @@ import NaturalLanguage
         turn = Task { [weak self] in
             guard let self else { return }
             let start = now, language = Self.language(of: words)
-            let sound = systemSpeech ? nil : await BetterVoice.shared.sound(for: words, language: language)
+            var better = false, thought = 0.0, held = [Float]()
+            // Plays while the rest is still being made.
+            @MainActor func out() {
+                if !better { better = true; thought = now - start; voiced = text }
+                play(held)
+                held = []
+            }
+            if !systemSpeech, let pieces = await BetterVoice.shared.sound(for: words, language: language) {
+                do {
+                    for try await piece in pieces {
+                        guard !Task.isCancelled else { return }
+                        held += piece
+                        // Enough in hand first, so that a slow moment isn't heard.
+                        if better || held.count >= 5_760 { out() }
+                    }
+                } catch {}
+                guard !Task.isCancelled else { return }
+                if !held.isEmpty { out() }
+            }
             guard !Task.isCancelled else { return }
-            let thought = now - start
-            if let sound { play(sound) } else {
+            if !better {
+                thought = now - start
                 let utterance = AVSpeechUtterance(string: words)
                 utterance.voice = voice(for: language)
                 synthesizer.speak(utterance)
@@ -115,7 +133,7 @@ import NaturalLanguage
             // The room still echoes for a moment.
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             voiced = ""
-            onSpoken?(String(format: "%.1f s · %@ voice after %d ms · %@ · microphone %@ · %@", now - start - thought, sound == nil ? "basic" : "better",
+            onSpoken?(String(format: "%.1f s · %@ voice after %d ms · %@ · microphone %@ · %@", now - start - thought, better ? "better" : "basic",
                              Int(thought * 1000), inEar ? "headphones" : "speaker", open ? "open" : "paused", microphone.listening()))
         }
     }

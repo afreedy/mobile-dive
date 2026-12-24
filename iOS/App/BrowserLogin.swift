@@ -8,13 +8,15 @@ import CryptoKit
 @MainActor final class BrowserLogin {
     static let redirect = "http://127.0.0.1:1455/auth/callback"
     /// OpenRouter returns no state of its own, so its address carries it.
-    enum Place { case chatGPT, openRouter }
+    enum Place { case chatGPT, chatGPTPlan, openRouter }
     private let place: Place
     private var port: NWEndpoint.Port { place == .openRouter ? 1456 : 1455 }
     private var host: String { place == .openRouter ? "localhost:1456" : "127.0.0.1:1455" }
     private var path: String { place == .openRouter ? "/callback/" + state : "/auth/callback" }
     var callback: String { "http://" + host + path }
-    private let state = UUID().uuidString
+    let state = UUID().uuidString
+    /// Everything the approved sign-in sent back.
+    private(set) var fields = [String: String]()
     let verifier = UUID().uuidString + UUID().uuidString
     private let listener: NWListener
     private var clients: [NWConnection] = []
@@ -97,7 +99,8 @@ import CryptoKit
                     self.close(connection); return
                 }
                 let code = fields.first(where:{ $0.name == "code" })?.value
-                let response = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nYou can return to Mobile Dive."
+                self.fields = Dictionary(fields.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { first, _ in first })
+                let response = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nYou can return to Kestrel."
                 connection.send(content:Data(response.utf8),completion:.contentProcessed { _ in connection.cancel() })
                 if let code, !code.isEmpty { self.events.continuation.yield(code) }
                 else { self.events.continuation.finish(throwing:GlideError.account("Sign-in wasn’t approved.")) }

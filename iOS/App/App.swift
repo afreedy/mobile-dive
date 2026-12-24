@@ -73,12 +73,12 @@ struct FlightView: View {
                             model.title.isEmpty
                                 ? (model.paired ? "Ready for a tap" : "Pair this iPhone") : model.title
                         )
-                        .font(.title.bold()).tracking(-0.75)
+                        .font(FlightFont.serif(32)).tracking(-0.4)
                         .accessibilityAddTraits(.isHeader)
                         Text(
                             model.info.isEmpty
                                 ? (model.paired
-                                    ? "Keep your hands off the blue target. Mobile Dive will tap it for you."
+                                    ? "Keep your hands off the blue target. Kestrel will tap it for you."
                                     : "Pair this iPhone to try one tap here.") : model.info
                         )
                         .font(.body).foregroundStyle(FlightPalette.detail).lineSpacing(2)
@@ -91,16 +91,14 @@ struct FlightView: View {
                 // All animation is below the target. Its bounds must be identical
                 // between issuing the tap and receiving the UIKit event.
                 ZStack {
-                    Circle().fill(.white.opacity(0.69))
-                        .overlay(Circle().stroke(.white, lineWidth: 1.5))
+                    Circle().stroke(FlightPalette.ink.opacity(0.15), lineWidth: 1.5)
                     Circle().fill(
                         LinearGradient(
                             colors: model.hit
-                                ? [Color(red: 0.0, green: 0.75, blue: 0.67), FlightPalette.sea]
-                                : [Color(red: 0.12, green: 0.67, blue: 1), FlightPalette.action],
+                                ? [FlightPalette.good, FlightPalette.good]
+                                : [Color(red: 0.165, green: 0.576, blue: 0.953), Color(red: 0.024, green: 0.306, blue: 0.847)],
                             startPoint: .topLeading, endPoint: .bottomTrailing)
                     )
-                    .shadow(color: FlightPalette.action.opacity(0.24), radius: 14, y: 7)
                     .padding(model.armed ? 9 : 16)
                     Image(systemName: model.hit ? "checkmark" : "hand.tap")
                         .font(.system(size: diameter * 0.31, weight: .medium))
@@ -142,7 +140,7 @@ struct FlightView: View {
             .frame(width: space.size.width, height: space.size.height)
         }
         .multilineTextAlignment(.center).foregroundStyle(FlightPalette.ink)
-        .background { FlightSky() }.tint(FlightPalette.action)
+        .background { FlightPalette.paper.ignoresSafeArea() }.tint(FlightPalette.action).environment(\.onPaper, true)
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             model.leaving()
         }

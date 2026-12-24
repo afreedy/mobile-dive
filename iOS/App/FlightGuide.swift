@@ -10,6 +10,7 @@ struct FlightGuide: View {
     let test: () -> Void
     /// Opens the page about OpenRouter, the other account that works.
     let router: () -> Void
+    let providers: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.dynamicTypeSize) private var type
     @Environment(\.scenePhase) private var scene
@@ -42,118 +43,89 @@ struct FlightGuide: View {
         if let fault { return fault.message }
         if repair && !busy {
             return
-                "iOS didn’t accept the saved pairing. Pair again on Wi-Fi. Your ChatGPT sign-in stays in place."
+                "iOS didn’t accept the saved pairing. Your AI stays connected."
         }
         if model.signingIn { return "Return here after approving in Safari." }
-        if offer { return "One small download lets Skydive tap, type and switch apps." }
-        if busy { return model.status.isEmpty ? "Keep Mobile Dive open." : model.status }
+        if offer { return "One small download lets \(helper) tap, type and switch apps." }
+        if busy { return model.status.isEmpty ? "Keep Kestrel open." : model.status }
         if !device.paired {
             return device.info.isEmpty
-                ? "Ask Skydive to open apps, tap and type. Pair this iPhone on Wi-Fi to get started."
+                ? "Pair on Wi-Fi to start."
                 : device.info
         }
         if complete {
-            return "Try a tap here, or finish setup and start talking to Skydive."
+            return ""
         }
         if verified {
-            return model.brain.routed ? "Connect OpenRouter to use your own models." : "Connect ChatGPT to use Skydive."
+            return model.brain == .plan ? "Connect an AI you already pay for." : model.brain.routed ? "Connect OpenRouter to use your own models." : "Connect ChatGPT to use Skydive."
         }
-        return "You’re paired. Let’s make sure Skydive can control your iPhone."
+        return "See if \(helper) can control it."
     }
+    private var helper: String { model.brain == .skydive ? "Skydive" : "Kestrel" }
     private var note: String {
         if busy { return "" }
         if fault != nil { return "" }
-        if repair { return "Approve Mobile Dive in Settings → Privacy & Security → Developer Mode." }
+        if repair { return "Approve Kestrel in Settings → Privacy & Security → Developer Mode." }
         let files = "Setup may download 20.5\u{00A0}MB and send device details to Apple."
         if !device.paired { return "Pairing stays on your iPhone. " + files }
         if offer { return "20.5 MB from GitHub or jsDelivr. Apple receives device details to approve setup." }
         if verified && !model.signedIn {
-            return "Independent app. Sign-in may say Codex."
+            return model.brain == .skydive ? "Independent app. Sign-in may say Codex." : "Independent app."
         }
-        if complete { return "You’ll approve the mic and screen before each call." }
+        if complete { return "iOS asks to share your screen each time you start. Turn on Microphone and choose Share Entire Screen." }
         return "Uses a local VPN, which may disconnect yours. " + files
     }
+    private var mood: BirdMood { busy ? .working : complete ? .done : .low }
     var body: some View {
-        GeometryReader { bounds in
-            let tight = bounds.size.height < 660 || type.isAccessibilitySize
-            VStack(spacing: 0) {
-                ScrollView {
-                    VStack(spacing: 0) {
-                        FlightCloud(
-                            symbol: error ? "exclamationmark" : verified ? "checkmark" : nil,
-                            moving: busy, paused: showingDetails || scene != .active
-                        )
-                        .frame(height: error ? (tight ? 72 : 104) : tight ? 116 : (device.pairing ? 148 : min(190, bounds.size.height * 0.29)))
-                        .padding(.bottom, error ? 16 : tight ? 22 : 38)
-                        if !model.supportStep.busy {
-                            SetupSteps(step: step, finished: complete)
-                        }
-                        Text(title).font(.system(.title, design: .default, weight: .bold))
-                            .tracking(-0.8).multilineTextAlignment(.center)
-                            .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
-                            .accessibilityAddTraits(.isHeader).padding(.top, 20)
-                            .padding(.horizontal, 18)
-                        if let progress = model.supportStep.progress {
-                            let value = model.checked ? 1 : progress
-                            ProgressView(value: value)
-                                .progressViewStyle(SetupTrack())
-                                .accessibilityLabel("Setup progress")
-                                .accessibilityIdentifier("flight.preparation.progress")
-                                .frame(maxWidth: 230).padding(.horizontal, 28).padding(.top, 24)
-                                .animation(reduced ? nil : .easeOut(duration: 0.23), value: value)
-                        } else {
-                            Text(subtitle).font(.body).foregroundStyle(FlightPalette.detail)
-                                .lineSpacing(3).frame(maxWidth: 360).fixedSize(horizontal: false, vertical: true)
-                                .padding(.horizontal, 30).padding(.top, 12)
-                            if let fault {
-                                FaultSteps(fault: fault).padding(.horizontal, 22).padding(.top, 20)
-                            }
-                            if device.pairing {
-                                Text(
-                                    "If iOS needs a restart, confirm Developer Mode after unlocking, then pair again."
-                                )
-                                .foregroundStyle(FlightPalette.detail).font(.subheadline).padding(.horizontal, 32)
-                                .padding(.top, 18)
-                            } else if busy {
-                                ProgressView().tint(FlightPalette.action).padding(.top, 20)
-                            }
-                        }
-                        if type.isAccessibilitySize { footer.padding(.top, 16) }
-                    }
-                    .padding(.vertical, 12).frame(maxWidth: .infinity)
-                }
-                .defaultScrollAnchor(.center, for: .alignment).scrollBounceBehavior(.basedOnSize)
-                .id(step.description + title)
-                VStack(spacing: 12) {
-                    Group { if let fault {
-                        HStack(spacing: 28) {
-                            FaultDetailsButton(fault: fault, report: report)
-                            if fault.fix == .appSettings {
-                                Button("Try again") { device.paired ? check() : device.pair() }
-                                    .accessibilityIdentifier("flight.recheck")
-                            } else if device.paired && fault.fix != .retry && fault.fix != .prepare {
-                                Button("Check again", action: check)
-                                    .accessibilityIdentifier("flight.recheck")
-                            }
-                        }
-                    } else if repair && !busy {
-                        Button("Check again", action: check)
-                            .accessibilityIdentifier("flight.recheck")
-                    } else if complete {
-                        Button("Test one tap", action: test).accessibilityIdentifier("flight.guide.tap")
-                    } else if offer {
-                        Button("Setup details") { showingDetails = true }
-                            .accessibilityIdentifier("flight.details")
-                    } }.buttonStyle(FlightTextButton())
-                    mainButton
-                    if !type.isAccessibilitySize { footer }
-                }
-                .frame(maxWidth: 370).padding(.horizontal, 22).padding(.top, 6).padding(.bottom, 16)
+        SkyScreen(mood: mood, steps: step, paused: showingDetails || scene != .active, reading: true, under: false) {
+            if !complete, !error {
+                Text("Step \(step) of 3").font(.subheadline.weight(.medium)).opacity(0.85).accessibilityLabel("Setup, step \(step) of 3")
             }
-            .animation(reduced ? nil : .easeInOut(duration: 0.36), value: step)
-            .animation(reduced ? nil : .easeInOut(duration: 0.25), value: offer)
+            BigWords(title, size: 36).accessibilityAddTraits(.isHeader)
+            if model.supportStep.progress == nil, !subtitle.isEmpty {
+                Text(subtitle).font(.body).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+            }
+            if let progress = model.supportStep.progress {
+                let value = model.checked ? 1 : progress
+                ProgressView(value: value).tint(FlightPalette.paper)
+                    .accessibilityLabel("Setup progress")
+                    .accessibilityIdentifier("flight.preparation.progress")
+                    .frame(maxWidth: 230)
+                    .animation(reduced ? nil : .easeOut(duration: 0.23), value: value)
+            } else if let fault {
+                FaultSteps(fault: fault)
+            } else if device.pairing {
+                Text("If iOS needs a restart, confirm Developer Mode after unlocking, then pair again.").font(.subheadline)
+            }
+            if !note.isEmpty {
+                Text(note).font(.footnote).opacity(0.85).lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+            }
+        } floor: {
+            Group {
+                if let fault {
+                    HStack(spacing: 28) {
+                        FaultDetailsButton(fault: fault, report: report)
+                        if fault.fix == .appSettings {
+                            Button("Try again") { device.paired ? check() : device.pair() }
+                                .accessibilityIdentifier("flight.recheck")
+                        } else if device.paired && fault.fix != .retry && fault.fix != .prepare {
+                            Button("Check again", action: check)
+                                .accessibilityIdentifier("flight.recheck")
+                        }
+                    }
+                } else if repair && !busy {
+                    Button("Check again", action: check)
+                        .accessibilityIdentifier("flight.recheck")
+                } else if complete {
+                    Button("Test one tap", action: test).accessibilityIdentifier("flight.guide.tap")
+                } else if offer {
+                    Button("Setup details") { showingDetails = true }
+                        .accessibilityIdentifier("flight.details")
+                }
+            }.buttonStyle(FlightTextButton())
+            mainButton
         }
-        .multilineTextAlignment(.center)
+        .animation(reduced ? nil : .easeInOut(duration: 0.36), value: step)
         .sheet(
             isPresented: $showingDetails,
             onDismiss: {
@@ -163,12 +135,12 @@ struct FlightGuide: View {
         ) {
             FlightPage(title: "Setup details", id: "flight.details.done", close: { showingDetails = false }) {
                 FlightSection {
-                    info("What it is", "iphone", .sky,
-                        "Apple’s Developer Disk Image adds the controls Skydive needs. Use it only if you’re authorized to use Apple’s developer tools.")
-                    info("Where it comes from", "arrow.down", .mint,
-                        "Mobile Dive downloads 20.5 MB over Wi-Fi from doronz88’s DeveloperDiskImage mirror on GitHub, or its copy on jsDelivr, and checks every file against Xcode 27C47. It downloads before starting the local VPN, so your own VPN stays on until then.")
-                    info("What Apple receives", "lock.shield.fill", .lilac,
-                        "For signing, Mobile Dive sends device identifiers directly to Apple. Your screen and microphone stay private during setup.")
+                    info("What it is",
+                        "Apple’s Developer Disk Image adds the controls Kestrel needs. Use it only if you’re authorized to use Apple’s developer tools.")
+                    info("Where it comes from",
+                        "Kestrel downloads 20.5 MB over Wi-Fi from doronz88’s DeveloperDiskImage mirror on GitHub, or its copy on jsDelivr, and checks every file against Xcode 27C47. It downloads before starting the local VPN, so your own VPN stays on until then.")
+                    info("What Apple receives",
+                        "For signing, Kestrel sends device identifiers directly to Apple. Your screen and microphone stay private during setup.")
                 }
                 Button("Check again") {
                     recheck = true
@@ -180,15 +152,7 @@ struct FlightGuide: View {
         }
     }
 
-    @ViewBuilder private var footer: some View {
-        if !note.isEmpty {
-            Text(note).font(.footnote).foregroundStyle(FlightPalette.detail)
-                .lineSpacing(2).padding(.horizontal, 10).fixedSize(horizontal: false, vertical: true)
-        }
-    }
-    private func info(_ title: LocalizedStringKey, _ icon: String, _ hue: FlightHue, _ copy: LocalizedStringKey) -> some View {
-        FlightRow(title: title, note: copy, icon: icon, hue: hue).padding(.vertical, 3)
-    }
+    private func info(_ title: LocalizedStringKey, _ copy: LocalizedStringKey) -> some View { FlightRow(title: title, note: copy) }
     @ViewBuilder private var mainButton: some View {
         if busy {
             if model.supportStep == .installing || model.phase == .stopping {
@@ -231,7 +195,10 @@ struct FlightGuide: View {
     }
     /// Either account is enough.
     @ViewBuilder private var accounts: some View {
-        if model.brain.routed {
+        if model.brain == .plan {
+            button("Connect \(model.brain.account)", "connect") { if model.brain.asksOnPage { providers() } else { model.signIn() } }
+            other("Use another AI", action: providers)
+        } else if model.brain.routed {
             button("Connect OpenRouter", "connect", action: router)
             other("Use ChatGPT instead") { model.signIn(.skydive) }
         } else {
@@ -240,7 +207,7 @@ struct FlightGuide: View {
         }
     }
     private func other(_ label: LocalizedStringKey, action: @escaping () -> Void) -> some View {
-        Button(label, action: action).font(.subheadline.weight(.medium)).foregroundStyle(FlightPalette.action)
+        Button(label, action: action).font(.subheadline.weight(.medium)).foregroundStyle(.white)
             .buttonStyle(.plain).frame(minHeight: 44).contentShape(Rectangle())
             .accessibilityIdentifier("flight.connect.other")
     }
@@ -253,61 +220,8 @@ struct FlightGuide: View {
         -> some View
     {
         Button(action: action) {
-            HStack(spacing: 10) {
-                Text(label).font(.headline)
-                if !secondary { Image(systemName: "arrow.right").font(.callout.bold()).accessibilityHidden(true) }
-            }
+            Text(label)
         }.buttonStyle(FlightButton(secondary ? .quiet : .primary))
             .accessibilityIdentifier("flight." + id)
-    }
-}
-
-/// The whole of setup at a glance, so nobody wonders how much is left.
-private struct SetupSteps: View {
-    let step: Int
-    let finished: Bool
-    @Environment(\.dynamicTypeSize) private var type
-    var body: some View {
-        HStack(spacing: 8) {
-            ForEach(Array(["Pair", "Check", "Connect"].enumerated()), id: \.element) { index, name in
-                let done = finished || index + 1 < step, now = !finished && index + 1 == step
-                if index > 0 {
-                    Capsule().fill(FlightPalette.ink.opacity(done || now ? 0.35 : 0.12)).frame(width: 16, height: 2)
-                }
-                HStack(spacing: 6) {
-                    ZStack {
-                        Circle().fill(now ? FlightPalette.ink : done ? FlightPalette.sea : FlightPalette.ink.opacity(0.09))
-                        if done { Image(systemName: "checkmark").font(.system(size: 10, weight: .heavy)).foregroundStyle(.white) }
-                        else { Text("\(index + 1)").font(.system(size: 12, weight: .bold)).foregroundStyle(now ? .white : FlightPalette.detail) }
-                    }
-                    .frame(width: 22, height: 22)
-                    if !type.isAccessibilitySize {
-                        Text(name).font(.footnote.weight(.semibold)).foregroundStyle(now ? FlightPalette.ink : FlightPalette.detail)
-                            .fixedSize()
-                    }
-                }
-            }
-        }
-        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-        .accessibilityElement(children: .ignore).accessibilityLabel(finished ? "Setup complete" : "Step \(step) of 3")
-    }
-}
-
-/// Keep a single native progress element. The track itself is decoration.
-private struct SetupTrack: ProgressViewStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        let fraction = configuration.fractionCompleted ?? 0
-        Capsule().fill(FlightPalette.ink.opacity(0.09))
-            .overlay(alignment: .leading) {
-                GeometryReader { track in
-                    Capsule().fill(
-                        LinearGradient(
-                            colors: [FlightPalette.action, Color(red: 0.09, green: 0.71, blue: 0.82)],
-                            startPoint: .leading, endPoint: .trailing)
-                    )
-                    .frame(width: track.size.width * fraction)
-                }
-            }
-            .frame(height: 7)
     }
 }

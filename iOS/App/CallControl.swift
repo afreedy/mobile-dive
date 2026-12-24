@@ -7,10 +7,10 @@ import ActivityKit
 #endif
 
 enum CallDestination: String, AppEnum {
-    case start, stop, refresh
-    static var typeDisplayRepresentation: TypeDisplayRepresentation { "Mobile Dive call" }
+    case start, stop, refresh, hold
+    static var typeDisplayRepresentation: TypeDisplayRepresentation { "Kestrel call" }
     static var caseDisplayRepresentations: [Self: DisplayRepresentation] {
-        [.start: "Start a Call", .stop: "Stop Call", .refresh: "Refresh Call Status"]
+        [.start: "Start a Call", .stop: "Stop Call", .refresh: "Refresh Call Status", .hold: "Pause or Continue"]
     }
 }
 
@@ -29,7 +29,7 @@ enum ControlVPN {
 /// The widget supplies the button. Only the main app hosts the call, even
 /// when iOS wakes it without bringing a window to the front.
 struct DiveControlIntent: AppIntent {
-    static let title: LocalizedStringResource = "Mobile Dive"
+    static let title: LocalizedStringResource = "Kestrel"
     static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
     static var supportedModes: IntentModes { .background }
     static var allowedExecutionTargets: IntentExecutionTargets { .main }
@@ -51,11 +51,15 @@ struct DiveControlIntent: AppIntent {
 // This control starts the shared microphone and spoken replies together.
 extension DiveControlIntent: AudioRecordingIntent, AudioPlaybackIntent, LiveActivityIntent {}
 
-/// Nothing from the shared display or spoken conversation belongs on the
-/// Lock Screen. The system can show only connection state and elapsed time.
+/// What the Dynamic Island and the Lock Screen know. `words` are only for the
+/// opened Island, on a phone in use: the Lock Screen never shows them.
 struct DiveCallAttributes: ActivityAttributes {
     struct ContentState: Codable, Hashable {
+        enum Mode: String, Codable { case connecting, listening, hearing, working, held, asking, done }
+        var mode = Mode.connecting
         var connectedAt: Date?
+        var step = 0
+        var words = ""
     }
 }
 
@@ -74,9 +78,10 @@ struct DiveCallAttributes: ActivityAttributes {
 
     func begin(onDismiss: @escaping @MainActor () -> Void) throws {
         let content = ActivityContent<DiveCallAttributes.ContentState>(
-            state: .init(connectedAt: nil), staleDate: Date().addingTimeInterval(90))
+            state: .init(), staleDate: Date().addingTimeInterval(90))
         let activity = try Call.request(attributes: DiveCallAttributes(), content: content, pushType: nil)
         current = activity
+        state = .init(); sent = state; busy = false
         observation = Task { [weak self] in
             for await state in activity.activityStateUpdates {
                 guard !Task.isCancelled, self?.current?.id == activity.id else { return }
@@ -88,17 +93,62 @@ struct DiveCallAttributes: ActivityAttributes {
         }
     }
 
-    func connected() {
-        guard let current else { return }
-        let now = Date()
-        Task {
-            await current.update(.init(state: .init(connectedAt: now), staleDate: nil))
+    private var state = DiveCallAttributes.ContentState()
+    private var sent = DiveCallAttributes.ContentState()
+    private var sending: Task<Void, Never>?
+    private var resting: Task<Void, Never>?
+    /// A task is under way, whatever is said or asked meanwhile.
+    private var busy = false
+    func connected() { change { $0.mode = .listening; $0.connectedAt = Date() } }
+    /// Speech in the room during a task doesn't make it look idle.
+    func heard(_ words: String) {
+        guard !busy, state.mode != .held, state.mode != .asking else { return }
+        change { $0.mode = .hearing; $0.words = words }
+        // Not everything that is heard becomes a task.
+        rest(after: 6)
+    }
+    func show(_ log: DiveLog) {
+        busy = log.working
+        if log.isEmpty { change { $0.mode = .listening; $0.step = 0; $0.words = "" }; return }
+        guard !log.over else { finished(nil); return }
+        change { if $0.mode != .asking { $0.mode = log.paused ? .held : .working }; $0.step = log.tags.count; $0.words = log.newest ?? log.asked }
+    }
+    /// It can say something halfway. The task goes on then, and so does the dive.
+    func answered(_ words: String) { if busy { change { $0.words = words } } else { finished(words) } }
+    /// A tick for a moment, then back to listening.
+    private func finished(_ words: String?) {
+        guard state.connectedAt != nil else { return }
+        change { $0.mode = .done; $0.words = words ?? $0.words }
+        rest(after: 5)
+    }
+    private func rest(after seconds: Double) {
+        resting = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            self?.change { $0.mode = .listening; $0.step = 0 }
+        }
+    }
+    func waiting(_ on: Bool) { let next: DiveCallAttributes.ContentState.Mode = on ? .asking : busy ? .working : .listening; change { $0.mode = next } }
+    private func change(_ edit: (inout DiveCallAttributes.ContentState) -> Void) {
+        resting?.cancel()
+        edit(&state)
+        state.words = String(state.words.prefix(160))
+        // One at a time and in order. Whatever changed meanwhile goes together.
+        guard sending == nil else { return }
+        sending = Task { [weak self] in
+            while let self, let current, state != sent {
+                let next = state
+                sent = next
+                await current.update(.init(state: next, staleDate: nil))
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            self?.sending = nil
         }
     }
 
     func end() async {
         observation?.cancel()
         observation = nil
+        resting?.cancel()
         let closing = current
         current = nil
         await closing?.end(nil, dismissalPolicy: .immediate)

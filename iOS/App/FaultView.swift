@@ -1,31 +1,24 @@
 import SwiftUI
 import UIKit
 
-/// The numbered steps for one failure.
+/// The numbered steps for one failure, on paper or in the sky.
 struct FaultSteps: View {
     let fault: FlightFault
     var body: some View {
         if !fault.steps.isEmpty {
-            VStack(alignment: .leading, spacing: 13) {
+            VStack(alignment: .leading, spacing: 14) {
                 ForEach(Array(fault.steps.enumerated()), id: \.offset) { index, step in
-                    HStack(alignment: .firstTextBaseline, spacing: 11) {
-                        Text("\(index + 1)")
-                            .font(.footnote.weight(.bold).monospacedDigit())
-                            .foregroundStyle(FlightPalette.action)
-                            .frame(minWidth: 12, alignment: .trailing)
-                            .accessibilityHidden(true)
-                        Text(step).font(.subheadline).foregroundStyle(FlightPalette.ink)
-                            .lineSpacing(2).multilineTextAlignment(.leading)
+                    HStack(alignment: .firstTextBaseline, spacing: 14) {
+                        Text("\(index + 1)").font(FlightFont.serif(20, .title3)).frame(minWidth: 14, alignment: .leading).accessibilityHidden(true)
+                        Text(step).font(.body).lineSpacing(2).multilineTextAlignment(.leading)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .accessibilityElement(children: .combine)
+                    .accessibilityElement(children: .ignore)
                     .accessibilityLabel("Step \(index + 1). \(step)")
                 }
             }
-            .padding(.horizontal, 18).padding(.vertical, 17)
-            .flightCard()
-            .frame(maxWidth: 380)
+            .padding(.top, 6).frame(maxWidth: 480)
             .accessibilityIdentifier("flight.fault.steps")
         }
     }
@@ -41,7 +34,7 @@ struct FaultDetailsButton: View {
             HStack(spacing: 6) {
                 Text("Details")
                 Text(fault.label).font(.footnote.weight(.semibold).monospaced())
-                    .foregroundStyle(FlightPalette.detail)
+                    .opacity(0.75)
             }
         }
         .buttonStyle(FlightTextButton())
@@ -59,13 +52,12 @@ struct FaultSheet: View {
     var body: some View {
         FlightPage(title: "\(fault.label)", id: "flight.fault.done", close: { dismiss() }) {
             VStack(alignment: .leading, spacing: 6) {
-                Text(fault.title).font(.title2.weight(.bold)).tracking(-0.6).accessibilityAddTraits(.isHeader)
+                Text(fault.title).font(FlightFont.serif(32)).tracking(-0.4).accessibilityAddTraits(.isHeader)
                 Text(fault.message).font(.body).foregroundStyle(FlightPalette.detail).lineSpacing(2)
             }
-            .padding(.horizontal, 6)
             FlightSection {
                 Link(destination: fault.link) {
-                    FlightRow(title: "How to fix \(fault.label)", note: "Open the troubleshooting guide", icon: "book.fill", hue: .sky) {
+                    FlightRow(title: "How to fix \(fault.label)", note: "Open the troubleshooting guide") {
                         RowArrow(leaves: true)
                     }
                 }
@@ -74,7 +66,7 @@ struct FaultSheet: View {
             FlightSection(title: "Report",
                 footer: "Setup steps, simple counts, sound levels, screen sizes, iPhone model and iOS version only. No names, addresses, account details or screen contents. Nothing is sent unless you share it.") {
                 ScrollView(.horizontal) {
-                    Text(verbatim: report).font(.caption.monospaced()).lineSpacing(3).textSelection(.enabled).padding(16)
+                    Text(verbatim: report).font(.caption.monospaced()).lineSpacing(3).textSelection(.enabled).padding(.vertical, 10)
                         .accessibilityIdentifier("flight.fault.report")
                 }
                 .scrollIndicators(.visible)
@@ -98,7 +90,7 @@ struct FaultSheet: View {
                 ShareLink(item: report) { Label("Share", systemImage: "square.and.arrow.up").lineLimit(1) }
                     .buttonStyle(FlightButton(.quiet)).accessibilityIdentifier("flight.fault.share")
             }
-            .padding(.horizontal, 18).padding(.vertical, 10)
+            .padding(.horizontal, 24).padding(.vertical, 10)
         }
         .presentationDetents([.large])
     }

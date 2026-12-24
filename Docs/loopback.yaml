@@ -1,0 +1,23 @@
+# For Clash Mi and other mihomo apps, with builds signed by a free Apple account.
+# Only 10.7.0.1, which is this iPhone, and name lookups go through it.
+mode: direct
+log-level: warning
+ipv6: false
+tun:
+  enable: true
+  stack: system
+  auto-route: true
+  inet4-address: [198.18.0.1/30]
+  loopback-address: [10.7.0.1]
+  route-address: [10.7.0.1/32, 198.18.0.0/30, "fdfe:dcba:9876::/126"]
+  dns-hijack: ["any:53"]
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: redir-host
+  nameserver: [1.1.1.1, 8.8.8.8]
+# Clash Mi wants one entry here. It is a plain connection.
+proxies:
+  - {name: Plain, type: direct}
+rules:
+  - MATCH,DIRECT

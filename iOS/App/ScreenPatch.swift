@@ -6,6 +6,10 @@ import UniformTypeIdentifiers
 /// Small comparisons and the picture itself, all without the graphics chip,
 /// which iOS takes away from an app that isn't in front.
 enum ScreenPatch {
+    private static let gray = CGColorSpaceCreateDeviceGray()
+    private static let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+    private static let jpegType = UTType.jpeg.identifier as CFString
+
     /// How different one spot is, from 0 to 255.
     static func change(_ old: CGImage, _ new: CGImage, x: Double, y: Double) -> Double? {
         guard let a = patch(old, x, y), let b = patch(new, x, y) else { return nil }
@@ -18,7 +22,7 @@ enum ScreenPatch {
         var values = [UInt8](repeating: 0, count: 16 * 12)
         let drawn = values.withUnsafeMutableBytes { bytes -> Bool in
             guard let context = CGContext(data: bytes.baseAddress, width: 16, height: 12, bitsPerComponent: 8, bytesPerRow: 16,
-                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0) else { return false }
+                                          space: gray, bitmapInfo: 0) else { return false }
             context.interpolationQuality = .low
             context.draw(part, in: CGRect(x: 0, y: 0, width: 16, height: 12))
             return true
@@ -28,14 +32,16 @@ enum ScreenPatch {
 
     /// The screen in 48 by 96 grays, without the status bar.
     static func outline(_ image: CGImage) -> [UInt8] {
-        let top = image.height * 7 / 100
-        guard let part = image.cropping(to: CGRect(x: 0, y: top, width: image.width, height: image.height - top)) else { return [] }
+        let top = Double(image.height * 7 / 100)
+        let keep = Double(image.height) - top
+        guard image.width > 0, keep > 0 else { return [] }
+        let fullHeight = 96.0 * Double(image.height) / keep
         var values = [UInt8](repeating: 0, count: 48 * 96)
         let drawn = values.withUnsafeMutableBytes { bytes -> Bool in
             guard let context = CGContext(data: bytes.baseAddress, width: 48, height: 96, bitsPerComponent: 8, bytesPerRow: 48,
-                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0) else { return false }
+                                          space: gray, bitmapInfo: 0) else { return false }
             context.interpolationQuality = .low
-            context.draw(part, in: CGRect(x: 0, y: 0, width: 48, height: 96))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: 48, height: fullHeight))
             return true
         }
         return drawn ? values : []
@@ -44,21 +50,30 @@ enum ScreenPatch {
     static func differs(_ old: [UInt8], _ new: [UInt8]) -> Bool {
         guard old.count == new.count else { return true }
         var cells = 0
-        for (a, b) in zip(old, new) where abs(Int(a) - Int(b)) > 10 { cells += 1 }
-        return cells >= 3
+        for (a, b) in zip(old, new) where abs(Int(a) - Int(b)) > 10 {
+            cells += 1
+            if cells >= 3 { return true }
+        }
+        return false
     }
 
-    static func photo(_ image: CGImage, tall: Int = 1024, quality: Double = 0.75) -> (data: Data, width: Int, height: Int)? {
+    static func photo(_ image: CGImage, tall: Int = 896, quality: Double = 0.68) -> (data: Data, width: Int, height: Int)? {
         let ratio = min(1, Double(tall) / Double(max(image.width, image.height)))
         let width = Int(Double(image.width) * ratio), height = Int(Double(image.height) * ratio)
-        guard width > 0, height > 0,
-              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
-        context.interpolationQuality = .high
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        guard let small = context.makeImage() else { return nil }
+        guard width > 0, height > 0 else { return nil }
+        let small: CGImage
+        if width == image.width && height == image.height {
+            small = image
+        } else {
+            guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: srgb, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+            context.interpolationQuality = .medium
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            guard let scaled = context.makeImage() else { return nil }
+            small = scaled
+        }
         let data = NSMutableData()
-        guard let target = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        guard let target = CGImageDestinationCreateWithData(data, jpegType, 1, nil) else { return nil }
         CGImageDestinationAddImage(target, small, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
         return CGImageDestinationFinalize(target) ? (data as Data, width, height) : nil
     }

@@ -73,10 +73,10 @@ pub unsafe extern "C" fn flight_screen_read(dev: *mut RRDevice, timeout_ms: u32)
             }).await.map_err(|_| "timeout")?
         })?;
         let pose = pose(&displays).ok_or("no-screen")?;
+        let (unique, id) = kept_shown((None, None), Some(&displays));
+        let mut link = device.link.lock().unwrap_or_else(|e| e.into_inner());
+        let link = &mut *link;
         if pose.screens > 1 {
-            let mut link = device.link.lock().unwrap_or_else(|e| e.into_inner());
-            let link = &mut *link;
-            let (unique, id) = kept_shown((None, None), Some(&displays));
             if unique != link.shown || link.shown_id != id {
                 (link.shown, link.shown_id, link.shown_size) = (unique, id, screen_size(&displays));
                 link.touchscreen = None;
@@ -86,6 +86,9 @@ pub unsafe extern "C" fn flight_screen_read(dev: *mut RRDevice, timeout_ms: u32)
                     });
                 }
             }
+        } else if link.shown.is_none() {
+            // Cache the single screen's identity so flight_warm / find_touchscreen skips a second deviceinfo RPC.
+            (link.shown, link.shown_id, link.shown_size) = (unique, id, screen_size(&displays));
         }
         Ok(pose)
     });

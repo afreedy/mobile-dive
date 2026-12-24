@@ -4,16 +4,16 @@ A button that starts a call from any app and ends it. The app stays in the backg
 
 ## Set it up
 
-Finish setup in Mobile Dive first. Then open Control Center, tap **+**, **Add a Control** and choose **Mobile Dive**.
+Finish setup in Kestrel first. Then open Control Center, tap **+**, **Add a Control** and choose **Kestrel**.
 
 1. Press the button and close Control Center if it stays open.
-2. Turn on the microphone and choose **Share Entire Screen**. Cancel leaves your VPN and everything else as it was.
+2. Kestrel presses **Share Entire Screen** for you once its link is up. That needs a VPN that already carries the local route. Otherwise, or with **Share the screen for me** off in Settings, turn on the microphone and choose it yourself. Cancel leaves your VPN and everything else as it was.
 3. Talk once the timer runs in the Live Activity.
 4. End the call with the button, the Live Activity or iOS’s own sharing indicator.
 
-The same button works on the Lock Screen and on the Action button, under Settings → Action Button → Controls. The shortcut **Start a Call** and “Hey Siri, start Mobile Dive” start a call the same way, and open the app only if setup isn’t finished.
+The same button works on the Lock Screen and on the Action button, under Settings → Action Button → Controls. The shortcut **Start a Call** and “Hey Siri, start Kestrel” start a call the same way, and open the app only if setup isn’t finished.
 
-If setup isn’t finished, a notification says so. If Mobile Dive is already on screen, it starts the call as usual.
+If setup isn’t finished, a notification says so. If Kestrel is already on screen, it starts the call as usual.
 
 **Replace another VPN** in Settings is on by default. A VPN that can’t carry the local connection is replaced once you have approved sharing, as in the app, and you reconnect it afterward. Turned off, the call ends with MD-32 instead.
 

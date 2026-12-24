@@ -29,6 +29,10 @@ import Foundation
         notices.finish("Connection lost")
         try await Task.sleep(for: .milliseconds(80))
         precondition(got.count == 4 && got.last == .issue("Connection lost"))
+        notices.answer("Done", whole: true); notices.answer("Done", whole: true)
+        precondition(got.count == 5)
+        notices.asked(); notices.answer("Done", whole: true)
+        precondition(got.count == 6)
         print("Passed answer coalescing, issue suppression, recovery, hangup and interruption checks")
     }
 }

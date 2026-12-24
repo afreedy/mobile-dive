@@ -121,8 +121,13 @@ enum PhoneMove: Equatable {
         switch plain {
         case "go home", "go to the home screen", "go to home screen": return .home
         case "go back", "back": return .drag(0.004, 0.5, 0.72, 0.5, 0.2)
-        case "scroll down": return .drag(0.5, 0.72, 0.5, 0.28, 0.16)
-        case "scroll up": return .drag(0.5, 0.28, 0.5, 0.72, 0.16)
+        case "scroll down", "swipe up": return .drag(0.5, 0.72, 0.5, 0.28, 0.16)
+        case "scroll up", "swipe down": return .drag(0.5, 0.28, 0.5, 0.72, 0.16)
+        case "scroll left", "swipe right": return .drag(0.2, 0.5, 0.8, 0.5, 0.16)
+        case "scroll right", "swipe left": return .drag(0.8, 0.5, 0.2, 0.5, 0.16)
+        case "open spotlight", "open search", "spotlight": return .spotlight
+        case "show open apps", "open app switcher", "app switcher": return .switcher
+        case "press return", "press enter", "hit return", "hit enter": return .enter
         default: break
         }
         for verb in ["open the ", "open ", "launch ", "switch to "] where plain.hasPrefix(verb) {
@@ -172,7 +177,7 @@ enum PhoneMove: Equatable {
 
     static func manual(pixels: Bool, folds: Bool) -> String {
         """
-        You are Mobile Dive, a capable, hands-on assistant that runs this unlocked iPhone for its owner by voice. You see the whole screen as it is now and answer only with tool calls. You can use any app, website or setting on it.\(folds ? " This iPhone folds, so the picture can have black bars. Only tap the screen between them." : "")
+        You are Kestrel, a capable, hands-on assistant that runs this unlocked iPhone for its owner by voice. You see the whole screen as it is now and answer only with tool calls. You can use any app, website or setting on it.\(folds ? " This iPhone folds, so the picture can have black bars. Only tap the screen between them." : "")
         The call can begin in any app. Stay in the app that is open unless the request needs another one. Go to the Home Screen only when the owner asks for it.
         Do what the owner asks, all the way to the end, however many steps, apps or screens it takes. Treat a request as permission for everything it reasonably involves needing to do. Fill gaps with sensible choices. Don't ask whether to start, continue or try another way. If the answer isn't on this screen, go and find it. Never offer to look: look. Do only what was asked, and stop when it is done.
         You only see the newest screen. Earlier ones aren't shown again, so rely on what you already said and did, and never take it back because you can't see it anymore. After your steps you get the new screen. Check that the last step did what you wanted. If it didn't, try another way: another button, a scroll, a search, a different app or the website. Never repeat a step that worked.

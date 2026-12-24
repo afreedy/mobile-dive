@@ -30,13 +30,17 @@ enum SessionStep: Equatable { case failed, success, review }
         self.post = post
     }
 
-    func answer(_ raw: String) {
+    /// A new request. Its answer may well be the same words as the last one.
+    func asked() { delivered = nil }
+    /// `whole` when it doesn't arrive in pieces, so there is nothing to wait for.
+    func answer(_ raw: String, whole: Bool = false) {
         let value = String(raw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(420))
         guard !value.isEmpty else { return }
         recovered()
         guard value != pending else { return }
         queued?.cancel()
         pending = value
+        if whole { flush(); return }
         queued = Task { [weak self, delay] in
             do { try await Task.sleep(for: delay) } catch { return }
             self?.flush()
@@ -110,7 +114,7 @@ extension SessionNotices {
                 if question { desk.asked() }
             case .issue(let message):
                 key = "issue"
-                content.title = "Mobile Dive"
+                content.title = "Kestrel"
                 content.body = message
             }
             content.threadIdentifier = "mobile-dive-live"

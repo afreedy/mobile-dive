@@ -24,6 +24,10 @@ import AVFAudio
     @Published private(set) var status=""
     @Published private(set) var level:Float=0
     @Published private(set) var lastAnswer:String?
+    /// What the last request turned into. Only the planner says.
+    @Published private(set) var dive=DiveLog()
+    /// What its owner is saying, while they say it.
+    @Published private(set) var heard:String?
     /// A step Skydive won't take without its owner.
     @Published private(set) var ask:OwnerAsk?
     @Published private(set) var activeSeconds=0
@@ -70,6 +74,10 @@ import AVFAudio
     private var pickerTime = UIBackgroundTaskIdentifier.invalid
     private let activity=ControlActivity()
     private var frontWatch:Task<Void,Never>?
+    /// Opens the link while the sharing panel is up, for a call from a control.
+    private var early:Task<Void,Error>?
+    /// Presses the sharing panel for its owner.
+    private var sharing:Task<Void,Never>?
     private var frontGate=ControlFrontGate()
     private var launched=0.0, started=0.0, lastContext=0.0,changed=0.0
     private var lastAudit=0.0
@@ -88,13 +96,25 @@ import AVFAudio
     private var app:UIApplication {UIApplication.shared}
     /// Who runs the phone. Changed between calls only.
     @Published private(set) var brain=Brain.chosen
-    private var connected:Bool {brain.routed ? RouterVault.saved : account.signedIn}
+    private var connected:Bool {
+        switch brain {
+        case .plan:ProviderVault.ready(ProviderBook.saved.chosen)
+        case .skydive:account.signedIn
+        case .mix:RouterVault.saved
+        }
+    }
+    /// The owner changed a service on its page.
+    func refresh(){if phase == .idle {signedIn=connected}}
     func use(_ next:Brain){
         guard phase == .idle,!signingIn,next != brain else {return}
-        Brain.chosen=next;brain=next;signedIn=connected;lastAnswer=nil;dismissError()
+        Brain.chosen=next;brain=next;signedIn=connected;lastAnswer=nil;dive=DiveLog();dismissError()
     }
     private func dial()->any PhoneCall {
-        brain.routed ? RouterCall(setup:.saved) : PhoneSession()
+        switch brain {
+        case .plan:PlanCall()
+        case .skydive:PhoneSession()
+        case .mix:RouterCall(setup:.saved)
+        }
     }
     private var knownPhase="idle"
     init(){
@@ -147,8 +167,10 @@ import AVFAudio
         return true
     }
     /// Back to where Skydive was working, once the owner has answered here.
+    private var wentBack=0.0
     private func goBack(){
-        guard phase == .live,app.applicationState == .active,let driver else {return}
+        guard phase == .live,app.applicationState == .active,let driver,now-wentBack>2 else {return}
+        wentBack=now
         let app=lastApp,pid=outside
         Task {
             if let app {_=await driver.issue(.open("App"),app:app,before:now+3)}
@@ -158,10 +180,10 @@ import AVFAudio
     /// Without notifications there is no other way to show a question.
     private func comeForward() async {
         guard phase == .live,app.applicationState != .active,let driver,let own=Bundle.main.bundleIdentifier else {return}
-        _=await driver.issue(.open("Mobile Dive"),app:own,before:now+3)
+        _=await driver.issue(.open("Kestrel"),app:own,before:now+3)
     }
     func dismissError(){fault=nil;status="";checked=false}
-    func clear(){guard phase == .idle else {return};dismissError();lastAnswer=nil}
+    func clear(){guard phase == .idle else {return};dismissError();lastAnswer=nil;dive=DiveLog()}
     func pairingChanged(){
         guard phase == .idle else {return}
         needsPairing=false;installedHere=false;checked=false;readyForLogin=false;supportStep = .idle;fault=nil
@@ -176,7 +198,13 @@ import AVFAudio
         signingIn=true;dismissError()
         auth=Task{
             defer {signingIn=false;signedIn=connected;auth=nil}
-            do { if brain.routed {try await account.routerLogin()} else {try await account.browserLogin()} }
+            do { 
+                switch brain {
+                case .plan:try await account.planLogin()
+                case .skydive:try await account.browserLogin()
+                case .mix:try await account.routerLogin()
+                }
+            }
             catch is CancellationError {Brain.chosen=before;brain=before}
             catch { explain(.account((error as? GlideError)?.message ?? "Couldn’t sign in. Check your internet connection and try again.",at:brain.account)) }
         }
@@ -195,7 +223,13 @@ import AVFAudio
     }
     func signOut(){
         guard !signingIn,phase == .idle else {return}
-        do {if brain.routed {try RouterVault.clear()} else {try account.logout()};signedIn=false;lastAnswer=nil;dismissError()}
+        do {
+            switch brain {
+            case .plan:try ProviderVault.remove(ProviderBook.saved.chosen)
+            case .skydive:try account.logout()
+            case .mix:try RouterVault.clear()
+            }
+            signedIn=false;lastAnswer=nil;dismissError()}
         catch {explain(.account("Unlock your phone and try again."))}
     }
 
@@ -252,7 +286,7 @@ import AVFAudio
         if test {readyForLogin=false}
         supportStep = prepare ? .checking : .idle
         path.mark(prepare ? "prepare" : (test ? "check":"start"))
-        phase = .waking;status="Starting the local connection…";fault=nil;lastAnswer=nil
+        phase = .waking;status="Starting the local connection…";fault=nil;lastAnswer=nil;heard=nil;dive=DiveLog()
         retiredReads.removeAll();recoveryCount=0
         pending=false;taps=0;events=0;switches=0;frames=0;rejected=0;latencies=[];activeSeconds=0
         ask=nil;stranger=nil;stuck=false;spoken=0;rejoins=0;lastApp=nil;outside=0
@@ -304,12 +338,12 @@ import AVFAudio
                     // While the owner chooses what to share, so that the first
                     // tap and the first app to open don't wait.
                     let ready=opener.driver
+                    Task {await ready.prepare()}
                     var pose=await ready.readPose()
                     if pose==nil {pose=await ready.readPose()}
                     if let pose,pose.folds {path.fact("Screens",pose.note)}
                     try check(id)
                     if app.applicationState != .active {try await waitActive(id,limit:6)}
-                    Task {await ready.prepare()}
                     path.mark("picker")
                     present(id)
                 }
@@ -358,7 +392,7 @@ import AVFAudio
     }
     /// iOS closes its pairing service while cellular is the only network. It
     /// opens again on Wi-Fi or offline, and a link made then keeps working after
-    /// cellular returns. The owner changes the setting, never Mobile Dive.
+    /// cellular returns. The owner changes the setting, never Kestrel.
     private func leaveCellular(_ id:UUID,path:FlightPath) async throws {
         path.mark("waiting-off")
         restoreData=true
@@ -534,9 +568,9 @@ import AVFAudio
     private func readable(_ e:Error)->FlightFault {
         if let fault=e as? FlightFault {return fault}
         if let problem=e as? FlightAssets.Problem {return problem.fault.traced("\(problem) · \(FlightAssets.source)")}
-        if let glide=e as? GlideError {return glide.account ? .account(glide.message,at:brain.account) : .service(glide.message,by:brain.routed ? "OpenRouter" : "Skydive")}
+        if let glide=e as? GlideError {return glide.account ? .account(glide.message,at:brain.account) : .service(glide.message,by:brain.service)}
         let code=e as NSError
-        return .service("Couldn’t reach \(brain.routed ? "OpenRouter" : "OpenAI").",by:brain.routed ? "OpenRouter" : "Skydive").traced("\(code.domain) \(code.code)")
+        return .service("Couldn’t reach \(brain == .skydive ? "OpenAI" : brain.account).",by:brain.service).traced("\(code.domain) \(code.code)")
     }
     private func check(_ id:UUID)throws {
         try Task.checkCancellation()
@@ -548,7 +582,7 @@ import AVFAudio
         while now<end {
             try check(id)
             if gate.sample(active:app.applicationState == .active,at:now){return}
-            try await Task.sleep(for:.milliseconds(75))
+            try await Task.sleep(for:.milliseconds(30))
         }
         throw FlightFault.panelOpen
     }
@@ -557,6 +591,7 @@ import AVFAudio
         sound.use(service.voice)
         let screen=PhoneCapture(pose:driver?.pose.flatMap{$0.folds ? $0:nil}){data in sound.push(data)}
         session=service;capture=screen;phase = .sharing;status=""
+        (service as? PlanCall)?.prewarm(folds:driver?.pose?.folds == true,network:!fromControl)
         if fromControl {
             screen.onPicker={ [weak self,weak service] in
                 guard let self,self.ticket==id else {return}
@@ -608,7 +643,7 @@ import AVFAudio
                         try await self.verifyFront(id,control:control,path:path)
                         await self.followFold(id,driver:control)
                         guard self.app.applicationState == .active else {throw CancellationError()}
-                        self.status="Keep Mobile Dive open."
+                        self.status="Keep Kestrel open."
                     }
                     try self.check(id)
                     self.link?.mark("pre-service")
@@ -637,23 +672,50 @@ import AVFAudio
             }
             try await self.home(id)
         }
+        // The control starts it once sharing is approved. Here the app is still in front.
+        if !fromControl {try? activity.begin { [weak self] in if self?.ticket==id {self?.stop()} }}
         audit("picker")
         screen.present()
+        pressShare(id,fromControl:fromControl)
     }
     private func wire(_ service:any PhoneCall,_ id:UUID){
-        service.valid={ [weak self] in self?.mediaReady(id)==true }
-        service.clear={ [weak self] in self?.ready(id)==true }
+        (service as? PlanCall)?.elements={ [weak self] in
+            guard let self,self.ready(id) else {return nil}
+            return await self.driver?.elements()
+        }
+        (service as? PlanCall)?.names={ [weak self] in await self?.driver?.appNames() ?? [] }
+        (service as? PlanCall)?.onDive={ [weak self] log in
+            guard let self,self.ticket==id else {return}
+            if !log.isEmpty,log.asked != self.dive.asked || (self.dive.over && !log.over) {self.notices.asked()}
+            self.dive=log
+            if log.working {self.heard=nil}
+            self.activity.show(log)
+        }
+        (service as? PlanCall)?.onHeard={ [weak self] words in
+            guard let self,self.ticket==id else {return}
+            self.heard=words
+            self.activity.heard(words)
+        }
+        (service as? PlanCall)?.onInFront={ [weak self] in
+            guard let self,self.ticket==id else {return}
+            self.goBack()
+        }
+        service.valid={ [weak self] in self?.videoReady(id)==true }
+        service.clear={ [weak self] in self?.videoReady(id)==true && self?.recovery.paused == false }
+        // Not the service itself: its own callback would keep it for good.
+        let whole=service is PlanCall
         service.onAnswer={ [weak self] value in
             guard let self,self.ticket==id else {return}
-            self.lastAnswer=value
-            self.notices.answer(value)
+            self.lastAnswer=value;self.heard=nil
+            self.activity.answered(value)
+            self.notices.answer(value,whole:whole)
         }
         service.onStep={ [weak self] event in
             guard let self,self.ticket==id,!self.recovery.paused else {return}
             switch event {
             case .failed:break
             case .success:self.notices.recovered()
-            case .review:self.notices.issue("Skydive skipped a step it isn’t allowed to take. Tell it what to do instead.")
+            case .review:self.notices.issue("\(self.brain.name) skipped a step it isn’t allowed to take. Say what to do instead.")
             }
         }
         service.onFrame={ [weak self] in if self?.ticket==id {self?.frames+=1} }
@@ -664,6 +726,7 @@ import AVFAudio
         service.onAsk={ [weak self] request in
             guard let self,self.ticket==id,self.phase == .live else {return false}
             self.ask=request
+            self.activity.waiting(true)
             self.speak("Is this OK? "+request.text)
             if self.app.applicationState != .active,await !self.desk.show(request) {await self.comeForward()}
             return self.ticket==id
@@ -671,6 +734,7 @@ import AVFAudio
         service.onAsked={ [weak self] request in
             guard let self,self.ask?.id==request.id || self.ask==nil else {return}
             self.ask=nil
+            self.activity.waiting(false)
             self.desk.withdraw()
         }
         service.onTrouble={ [weak self] note in
@@ -687,7 +751,7 @@ import AVFAudio
         guard ticket==id,session===service else {return}
         // A long call may drop now and then. Only drops in a row count.
         if now-lineUp>60 {rejoins=0}
-        guard phase == .live,rejoins<3,service.mayRejoin,let capture,capture.latestFrame != nil,now-capture.lastAudioAt<3 else {
+        guard phase == .live,rejoins<3,service.mayRejoin,let capture,capture.hasFrame,now-capture.lastAudioAt<3 else {
             finish(reason,code:code);return
         }
         rejoins+=1
@@ -724,19 +788,19 @@ import AVFAudio
         try check(id)
         guard let driver,let capture,session != nil,phase == .connecting else {throw CancellationError()}
         if app.applicationState != .active {try await waitActive(id,limit:6)}
-        guard capture.latestFrame != nil,now-capture.lastAudioAt<2 else {throw FlightFault.noMedia}
+        guard capture.hasFrame,now-capture.lastAudioAt<2 else {throw FlightFault.noMedia}
         audit("opening-home")
         let departed=now
         guard await driver.issueHomeFromFlight(before:now+1.4,stranger:stranger) == .sent else {throw FlightFault.home}
         try check(id)
         let end=now+6
         while now<end {
-            try await Task.sleep(for:.milliseconds(40))
+            try await Task.sleep(for:.milliseconds(20))
             try check(id)
-            if app.applicationState == .background,now-departed>0.55,capture.lastFrameAt>departed,
+            if app.applicationState == .background,now-departed>0.15,capture.lastFrameAt>departed,
                let front=await driver.current(),front.valid,let top=front.pid,
                top != ProcessInfo.processInfo.processIdentifier,
-               capture.latestFrame != nil,now-capture.lastAudioAt<1.6,app.applicationState == .background {
+               capture.hasFrame,now-capture.lastAudioAt<1.6,app.applicationState == .background {
                 try activate(id,top:top,after:departed)
                 return
             }
@@ -748,7 +812,7 @@ import AVFAudio
         guard let session,let capture,phase == .connecting,app.applicationState == .background,
               top>0,top != ProcessInfo.processInfo.processIdentifier else {throw CancellationError()}
         guard tunnel?.connected==true else {throw FlightFault.vpnLost}
-        guard capture.latestFrame != nil,now-capture.lastAudioAt<1.6 else {throw FlightFault.noMedia}
+        guard capture.hasFrame,now-capture.lastAudioAt<1.6 else {throw FlightFault.noMedia}
         recovery.restored();recoveryCount=0
         pid=top;outside=top;revision=1;changed=boundary;lastContext=now;started=now;lineUp=now
         askedAt=now;renewedAt=now
@@ -759,6 +823,11 @@ import AVFAudio
         link?.mark("live")
         audit("live")
         supervise(id)
+    }
+    private func videoReady(_ id:UUID)->Bool {
+        guard ticket==id,phase == .live,app.applicationState == .background,app.isProtectedDataAvailable,
+              let capture,capture.hasFrame,now-capture.lastAudioAt<2 else {return false}
+        return true
     }
     private func ready(_ id:UUID)->Bool {
         mediaReady(id) && !recovery.paused
@@ -857,7 +926,7 @@ import AVFAudio
     /// ends without its app, is told once a minute that the call goes on.
     private func forgotten()->Bool {
         if ask != nil || voice.talking {askedAt=now}
-        if QuietLimit.over(now-max(askedAt,session?.busyAt ?? 0),sound:level>0.2) {return true}
+        if QuietLimit.over(now-max(askedAt,session?.busyAt ?? 0),sound:level>0.2,limit:quietLimit) {return true}
         if now-renewedAt>=60 {
             renewedAt=now
             // Long calls can outlive the control's cached phase.
@@ -939,6 +1008,9 @@ import AVFAudio
         service.changeView(revision,after:moved ? issued : capture.lastFrameAt-0.001)
         return true
     }
+    private var quietLimit:Double {QuietLimit.seconds(brain)}
+    /// Hold the task still, or let it go on. The button in the Dynamic Island.
+    func holdOrGoOn(){(session as? PlanCall)?.holdOrGoOn()}
     func stop(){follow=nil;tries=9;finish(nil,code:"stopped")}
     private func finish(_ reason:FlightFault?,code:String){
         guard phase != .idle && phase != .stopping else {return}
@@ -946,8 +1018,10 @@ import AVFAudio
         endPickerTime()
         frontWatch?.cancel()
         frontWatch=nil
+        sharing?.cancel();early?.cancel()
+        sharing=nil;early=nil
         if !checking {
-            let message = code=="quiet" ? "The call ended after 2 minutes without a request." : reason?.message
+            let message = code=="quiet" ? "Nothing was asked for \(Int(quietLimit/60)) minutes, so Kestrel stopped sharing your screen." : reason?.message
             notices.finish(message)
         }
         voice.finish()
@@ -965,7 +1039,7 @@ import AVFAudio
         let next=follow,test=checking,install=preparing
         follow=nil
         status=next==nil ? "":"Trying again…"
-        ask=nil;desk.withdraw()
+        ask=nil;heard=nil;desk.withdraw()
         oldDriver?.stop()
         retiredReads.merge(oldDriver?.readFailures ?? [:],uniquingKeysWith:+)
         driver=nil;tunnel=nil;capture=nil;connector=nil
@@ -1033,6 +1107,7 @@ import AVFAudio
 
     static func press(_ target:CallDestination) async throws {
         let received=ProcessInfo.processInfo.systemUptime
+        if target == .hold {live.holdOrGoOn();return}
         // The system may show an old action. Never toggle the real call
         // in response to a stale button. Refresh it from the current state.
         guard target != .refresh, target == live.controls.state.action else {
@@ -1049,13 +1124,13 @@ import AVFAudio
         }
         guard live.phase == .idle,!live.signingIn,!setup.busy,!setup.pairing else {return}
         guard UIApplication.shared.applicationState == .background else {
-            // Mobile Dive itself was underneath Control Center.
+            // Kestrel itself was underneath Control Center.
             CallRequest.shared.ask(.start)
             return
         }
         if let fault=missing {
             // Control Center doesn't open the app or show why nothing happened.
-            live.tell(fault == .microphone ? fault.message:"Open Mobile Dive and finish setup first.")
+            live.tell(fault == .microphone ? fault.message:"Open Kestrel and finish setup first.")
             throw fault
         }
         try await live.startFromControl(received:received)
@@ -1121,6 +1196,52 @@ extension FlightLive {
         present(id,fromControl:true)
     }
 
+    /// iOS asks at the start of every call. Its owner has just started this one,
+    /// so Kestrel presses the panel for them. Without a link in time, or with a
+    /// panel it can't read, the panel simply waits as it always did.
+    private func pressShare(_ id:UUID,fromControl:Bool){
+        sharing?.cancel();early?.cancel();early=nil
+        guard SharePanel.on else {return}
+        if fromControl {openEarly(id)}
+        let name=Bundle.main.object(forInfoDictionaryKey:"CFBundleDisplayName") as? String ?? "Kestrel"
+        sharing=Task { [weak self] in
+            var presses=SharePresses(),said=false
+            let end=(self?.now ?? 0)+14
+            if let early=self?.early {try? await early.value}
+            while !Task.isCancelled,!presses.over {
+                guard let self,self.ticket==id,self.phase == .sharing || self.phase == .connecting,self.now<end,
+                      self.tunnel?.connected==true,let hands=self.driver else {return}
+                let items=await hands.elements(budget:900) ?? []
+                guard !Task.isCancelled,self.ticket==id,self.phase == .sharing || self.phase == .connecting else {return}
+                if let spot=presses.next(SharePanel.read(items,app:name),at:self.now) {
+                    let sent=await hands.issue(.tap(Double(spot.x),Double(spot.y)),before:self.now+1.5)
+                    if !said {said=true;self.link?.mark("share-pressed",note:"\(sent)")}
+                }
+                try? await Task.sleep(for:.milliseconds(120))
+            }
+        }
+    }
+
+    /// Only where the owner's own VPN already carries the route. Nothing is
+    /// switched or saved then, so there is no reason to wait for the panel.
+    private func openEarly(_ id:UUID){
+        #if DIVE_BORROWED_VPN
+        guard let route=tunnel,let control=driver,let path=link else {return}
+        route.checkExistingRoute()
+        let opener=FlightConnector(route:route,driver:control,path:path,host:.init(
+            check:{[weak self] in guard let self else {throw CancellationError()};try self.check(id)},
+            waitActive:{_ in throw FlightFault.panelOpen},say:{_ in}))
+        connector=opener
+        early=Task {
+            let data=try PairStore.read()
+            try await route.start(service:FlightPort.remembered() ?? FlightPort.usual,launch:.control(allowSwitch:false))
+            try check(id)
+            path.mark("route-early")
+            try await opener.open(data,allowRecovery:false)
+        }
+        #endif
+    }
+
     private func endPickerTime(){
         guard pickerTime != .invalid else {return}
         app.endBackgroundTask(pickerTime)
@@ -1130,13 +1251,13 @@ extension FlightLive {
     private func checkControl(_ id:UUID)throws {
         try check(id)
         guard phase == .connecting,app.applicationState == .background else {throw CancellationError()}
-        guard let capture,capture.latestFrame != nil,capture.lastAudioAt>0,
+        guard let capture,capture.hasFrame,capture.lastAudioAt>0,
               now-capture.lastAudioAt<2 else {throw FlightFault.noMedia}
     }
 
     /// Only read-only discovery while the approved stream starts.
     private func prepareControlLink(_ id:UUID) {
-        guard let route=tunnel,let control=driver,let path=link else {return}
+        guard early==nil,let route=tunnel,let control=driver,let path=link else {return}
         route.checkExistingRoute()
         connector=FlightConnector(route:route,driver:control,path:path,host:.init(
             check:{[weak self] in guard let self else {throw CancellationError()};try self.checkControl(id)},
@@ -1146,15 +1267,23 @@ extension FlightLive {
     /// No VPN changes or pairing access until both approved tracks arrive.
     private func openFromControl(_ id:UUID) async throws {
         try checkControl(id)
-        guard let route=tunnel,let control=driver,let path=link,let opener=connector else {throw CancellationError()}
-        let data=try PairStore.read()
-        path.mark("route-start")
-        try await route.start(service:FlightPort.remembered() ?? FlightPort.usual,
-                              launch:.control(allowSwitch:ControlVPN.maySwitch()))
-        try checkControl(id)
-        path.mark("route-up")
-        (session as? PhoneSession)?.gatherCandidates()
-        try await opener.open(data,allowRecovery:false)
+        guard let route=tunnel,let control=driver,let path=link else {throw CancellationError()}
+        if let early {
+            // Opened behind the panel. What stopped it then would stop it now.
+            try await early.value
+            path.mark("route-up")
+            (session as? PhoneSession)?.gatherCandidates()
+        } else {
+            guard let opener=connector else {throw CancellationError()}
+            let data=try PairStore.read()
+            path.mark("route-start")
+            try await route.start(service:FlightPort.remembered() ?? FlightPort.usual,
+                                  launch:.control(allowSwitch:ControlVPN.maySwitch()))
+            try checkControl(id)
+            path.mark("route-up")
+            (session as? PhoneSession)?.gatherCandidates()
+            try await opener.open(data,allowRecovery:false)
+        }
         try checkControl(id)
         audit("connected")
         async let pose=control.readPose()
@@ -1162,7 +1291,7 @@ extension FlightLive {
         try checkControl(id)
         path.mark(state.stage)
         guard state == .ready else {
-            throw state.fault(afterInstall:false) ?? FlightFault.session("Open Mobile Dive to set up iPhone controls.")
+            throw state.fault(afterInstall:false) ?? FlightFault.session("Open Kestrel to set up iPhone controls.")
         }
         Task {await control.prepare()}
         if let pose=await pose,pose.folds {
@@ -1201,7 +1330,7 @@ extension FlightLive {
         while now<end {
             if let top=try await sampleFront(id,driver:driver),
                let frame=capture?.latestFrame,ScreenFrame.hasContrast(frame) {return top}
-            try await Task.sleep(for:.milliseconds(95))
+            try await Task.sleep(for:.milliseconds(50))
         }
         throw FlightFault.foreground
     }
@@ -1230,7 +1359,7 @@ final class MicRoute:@unchecked Sendable {
     /// Mean square levels: the room before the voice, and while it speaks.
     private var room=0.0,heard=0.0,count=0.0
     func use(_ next:any VoiceInput){lock.withLock{input=next}}
-    /// Mobile Dive is about to speak. Muted, the call gets silence, not a gap.
+    /// Kestrel is about to speak. Muted, the call gets silence, not a gap.
     func speaking(muted:Bool){lock.withLock{
         if !speaking {heard=0;count=0}
         speaking=true;self.muted=muted

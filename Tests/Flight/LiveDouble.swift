@@ -42,6 +42,28 @@ enum SelfCheck {
 }
 
 /// No key and no network here.
+@MainActor enum ProviderDesk {
+    private static var saved = Set<ProviderKind>()
+    static func ready(_ kind: ProviderKind) -> Bool { saved.contains(kind) }
+    static func save(_ text: String, for kind: ProviderKind) async -> String? {
+        guard text.hasPrefix("test-") else { return "That isn’t a key." }
+        saved.insert(kind)
+        return nil
+    }
+    static func remove(_ kind: ProviderKind) -> String? { saved.remove(kind); return nil }
+    static func models(_ kind: ProviderKind) async -> [ModelChoice] {
+        [ModelChoice(id: "claude:sonnet", name: "Sonnet", maker: "Claude Code", efforts: ["low", "medium", "high"]),
+         ModelChoice(id: "antigravity:gemini-4-carbon", name: "Gemini Carbon", maker: "Antigravity", efforts: ["low", "medium", "high"]),
+         ModelChoice(id: "careful", name: "Careful", efforts: ["none", "low"])]
+    }
+    static func accounts() async -> MacAccounts {
+        MacAccounts.saved.known = [MacAccount(maker: "codex", service: "Codex", account: "main", name: "Personal", email: "me@example.com", plan: "Plus"),
+                                   MacAccount(maker: "codex", service: "Codex", account: "work", name: "Work", email: "me@work.example", plan: "Team"),
+                                   MacAccount(maker: "claude", service: "Claude Code", account: "main", name: "Main", email: "me@example.com", plan: "Pro")]
+        return .saved
+    }
+    static func test(_ kind: ProviderKind) async -> String { "Works. First step after 1.2 seconds." }
+}
 enum RouterVault { static func read() -> String? { nil } }
 enum RouterProbe {
     enum Outcome { case hit(seconds: Double), turned(pixels: Bool), missed, failed(String) }
@@ -61,6 +83,7 @@ enum RouterProbe {
     @Published var phase: SoloPhase = .idle
     @Published var brain = Brain.skydive
     func use(_ next: Brain) { brain = next }
+    func refresh() {}
     func connect(key: String) async -> String? { "OpenRouter didn’t accept that key." }
     @Published var signedIn = ProcessInfo.processInfo.arguments.contains("--test-signed-in")
     @Published var signingIn = false
@@ -72,6 +95,8 @@ enum RouterProbe {
     var activeSeconds = 0
     var lastAnswer: String?
     @Published var ask: OwnerAsk?
+    @Published var dive = DiveLog()
+    @Published var heard: String?
     func allow(_ yes: Bool) { ask = nil; lastAnswer = yes ? "You said yes." : "You said no." }
     func reply(_ words: String) -> Bool { lastAnswer = "You wrote: " + words; objectWillChange.send(); return true }
     @Published var needsPairing=false
@@ -88,9 +113,11 @@ enum RouterProbe {
         let args = ProcessInfo.processInfo.arguments
         // Setup left unfinished by an earlier test starts a check by itself.
         if args.contains("--test-not-found") { UserDefaults.standard.set(true, forKey: "flight.completedSetup") }
+        // Tests share one simulator, so a test that needs unfinished setup says so.
+        if args.contains("--test-unfinished") { UserDefaults.standard.set(false, forKey: "flight.completedSetup") }
         guard let idx = args.firstIndex(of: "--test-preview"), args.indices.contains(idx + 1) else { return }
         let state = args[idx + 1]
-        let completed = ["ready", "warming", "sharing", "listening", "question", "asking", "reply", "interrupted"].contains(state)
+        let completed = ["ready", "warming", "sharing", "listening", "question", "asking", "reply", "interrupted", "diving", "surfaced", "hearing", "held"].contains(state)
         // Any entry of the catalogue, such as fault-31.
         if state.hasPrefix("fault-") {
             UserDefaults.standard.set(false, forKey:"flight.completedSetup")
@@ -113,6 +140,17 @@ enum RouterProbe {
             activeSeconds = 24
             level = 0.58
             events = 3
+        case "diving", "surfaced":
+            brain = .plan
+            dive = DiveLog(asked: "Turn on dark mode")
+            for step in ["Open Settings", "Tap Appearance"] { dive.start(step); dive.end(fine: true) }
+            dive.start("Tap Dark")
+            if state == "diving" { phase = .live; activeSeconds = 7; level = 0.2 }
+            else { dive.end(fine: true); dive.over = true; lastAnswer = "Dark mode is on." }
+        case "hearing": phase = .live; activeSeconds = 3; level = 0.6; heard = "Turn on dark"
+        case "held":
+            brain = .plan; phase = .live; activeSeconds = 9
+            dive = DiveLog(asked: "Turn on dark mode"); dive.start("Open Settings"); dive.end(fine: true); dive.paused = true
         case "reply":
             lastAnswer = "83 × 17 is 1,411."
         case "interrupted":

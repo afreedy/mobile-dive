@@ -12,7 +12,7 @@ if [[ "${1:-}" == "--preview" ]]; then
     fi
     for state in "$@"; do
         case "$state" in
-            guest|paired|prepare|preparing|signing|installing|verifying|finished|connect|ready|warming|sharing|listening|question|asking|reply|interrupted|reconnect|fault-[1-7][0-9]|tap-fault|report) ;;
+            guest|paired|prepare|preparing|signing|installing|verifying|finished|connect|ready|warming|sharing|listening|question|asking|reply|interrupted|diving|surfaced|hearing|held|reconnect|fault-[1-7][0-9]|tap-fault|report) ;;
             *) echo "Unknown preview state: $state" >&2; exit 2 ;;
         esac
     done
@@ -30,11 +30,12 @@ echo "Flight UI logs and screenshots in $d"
 # account client, WebRTC, developer services or the native input library.
 mkdir "$d/App" "$d/Checks"
 cp Tests/Flight/Check.swift "$d/Checks/"
-cp iOS/App/{App,Brain,RouterSetup,RouterModels,YourAIPage,AdvancedPage,RouterPage,TapReceipt,LiveView,Page,SettingsPage,HelpPage,BetterVoice,StartAction,FlightGuide,FlightOpening,FlightFault,FaultView,FlightSupport,FlightStyle,OwnerAsk,ScreenPose,StartGate}.swift Tests/Flight/LiveDouble.swift "$d/App/"
+cp iOS/App/{App,Brain,RouterSetup,RouterModels,YourAIPage,AdvancedPage,RouterPage,TapReceipt,LiveView,Page,SettingsPage,HelpPage,BetterVoice,SharePress,StartAction,FlightGuide,FlightOpening,FlightFault,FaultView,FlightSupport,FlightStyle,KestrelBird,KestrelSky,ControlRecovery,DiveLog,OwnerAsk,ScreenPose,StartGate,Planner/Provider,Planner/ProviderPage}.swift Tests/Flight/LiveDouble.swift "$d/App/"
 cp iOS/App/{CallControl.swift,TypingLayout.swift,KeyboardLayouts.json,Voice*.swift,*.metal} "$d/App/"
 sed -n '/^enum SoloPhase /p' iOS/App/Consent.swift > "$d/App/Phase.swift"
 grep -q 'enum SoloPhase' "$d/App/Phase.swift"
-cp -R iOS/App/Assets.xcassets "$d/App/"
+{ echo 'import CoreGraphics'; sed -n '/^struct ScreenItem/,/^}$/p' iOS/App/Planner/ScreenText.swift; } > "$d/App/ScreenItem.swift"
+cp -R iOS/App/Assets.xcassets iOS/App/Art iOS/App/Fonts "$d/App/"
 python3 - "$d" <<'PY'
 import sys,pathlib
 p=pathlib.Path(sys.argv[1])
@@ -105,19 +106,27 @@ for runtime,devices in json.load(sys.stdin)["devices"].items():
 sys.exit("FLIGHT_SIM_ID must identify a booted iOS 27 iPhone simulator")' "$sim"
     echo "Reusing supplied simulator $sim"
 else
-    sim=$(xcrun simctl create 'Flight isolated touch check' "${FLIGHT_SIM_DEVICE:-com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro}" com.apple.CoreSimulator.SimRuntime.iOS-27-2)
+    # The tests don't depend on each other, so two phones share them.
+    sims=(); many=${FLIGHT_SIMS:-2}; [[ "$mode" == preview ]] && many=1
     cleanupFlightSim(){
-        xcrun simctl shutdown "$sim" >/dev/null 2>&1 || true
-        xcrun simctl delete "$sim" || true
+        for sim in ${sims[@]+"${sims[@]}"}; do
+            xcrun simctl shutdown "$sim" >/dev/null 2>&1 || true
+            xcrun simctl delete "$sim" || true
+        done
     }
     trap cleanupFlightSim EXIT
-    xcrun simctl boot "$sim"
-    xcrun simctl bootstatus "$sim" >boot.log
-    xcrun simctl status_bar "$sim" override --time '9:41' --dataNetwork wifi --wifiBars 3 \
-        --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100 >status.log 2>&1 || true
-    if [[ -n "${FLIGHT_SIM_TEXT:-}" ]]; then
-        xcrun simctl ui "$sim" content_size "$FLIGHT_SIM_TEXT"
-    fi
+    for ((n = 0; n < many; n++)); do
+        sims+=("$(xcrun simctl create 'Flight isolated touch check' "${FLIGHT_SIM_DEVICE:-com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro}" "$(xcrun simctl list runtimes | grep -oE 'com.apple.CoreSimulator.SimRuntime.iOS-27-[0-9]+' | tail -1)")")
+        xcrun simctl boot "${sims[n]}"
+    done
+    for sim in "${sims[@]}"; do
+        xcrun simctl bootstatus "$sim" >>boot.log
+        xcrun simctl status_bar "$sim" override --time '9:41' --dataNetwork wifi --wifiBars 3 \
+            --cellularMode active --cellularBars 4 --batteryState charged --batteryLevel 100 >>status.log 2>&1 || true
+        if [[ -n "${FLIGHT_SIM_TEXT:-}" ]]; then
+            xcrun simctl ui "$sim" content_size "$FLIGHT_SIM_TEXT"
+        fi
+    done
 fi
 if [[ "$mode" == preview ]]; then
     # This branch installs a test-only app on the validated simulator above.
@@ -149,25 +158,36 @@ if [[ "$mode" == preview ]]; then
     exit 0
 fi
 result_code=0
-xcodebuild -scheme FlightTests -project FlightTests.xcodeproj -configuration Debug -destination "platform=iOS Simulator,id=$sim" -derivedDataPath "$d/Derived" -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO test >test.log 2>&1 || {
-    result_code=1
-    grep -E 'error:|TEST FAILED|Failing tests|failed:|^Test Case' test.log |tail -9|cut -c1-188 || true
-    xcrun simctl io "$sim" screenshot "$d/fail.png" >/dev/null 2>&1 || true
-}
-result=$(ls -td "$d"/Derived/Logs/Test/*.xcresult | head -1)
-xcrun xcresulttool export attachments --path "$result" --output-path "$d/att" >"$d/export.log"
+xcodebuild -scheme FlightTests -project FlightTests.xcodeproj -configuration Debug -destination "platform=iOS Simulator,id=${sims[0]}" -derivedDataPath "$d/Derived" CODE_SIGNING_ALLOWED=NO build-for-testing >build.log 2>&1 || { grep -E 'error:|BUILD FAILED' build.log | tail -12 | cut -c1-210; exit 1; }
+# FLIGHT_TESTS="testOne testTwo" runs just those.
+tests=(${FLIGHT_TESTS:-$(grep -oE 'func test[A-Za-z]+' Checks/Check.swift | cut -c6-)}); runs=()
+for n in "${!sims[@]}"; do
+    only=(); for ((t = n; t < ${#tests[@]}; t += ${#sims[@]})); do only+=("-only-testing:Checks/UI/${tests[t]}"); done
+    xcodebuild -scheme FlightTests -project FlightTests.xcodeproj -destination "platform=iOS Simulator,id=${sims[n]}" -derivedDataPath "$d/Derived" -resultBundlePath "$d/part$n.xcresult" "${only[@]}" CODE_SIGNING_ALLOWED=NO test-without-building >"part$n.log" 2>&1 &
+    runs+=($!)
+done
+for n in "${!runs[@]}"; do
+    wait "${runs[n]}" || {
+        result_code=1
+        grep -E 'error:|TEST FAILED|Failing tests|failed:|^Test Case' "part$n.log" | tail -9 | cut -c1-260 || true
+        xcrun simctl io "${sims[n]}" screenshot "$d/fail$n.png" >/dev/null 2>&1 || true
+    }
+    xcrun xcresulttool export attachments --path "$d/part$n.xcresult" --output-path "$d/att$n" >>"$d/export.log"
+done
+cat part?.log >test.log
+[[ $(grep -cE '^Test Case .* (passed|failed)' test.log) == "${#tests[@]}" ]] || { echo "Not every test ran" >&2; result_code=1; }
 python3 - <<'PY'
 from pathlib import Path
 import json,shutil,re
-p=Path('att')
 out=Path('screenshots')
 out.mkdir()
-for test in json.loads((p/'manifest.json').read_text()):
-    for item in test['attachments']:
-        name=item.get('suggestedHumanReadableName','')
-        match=re.search('flight-([a-z-]+)',name)
-        if match and item['exportedFileName'].endswith('.png'):
-            shutil.copyfile(p/item['exportedFileName'],out/(match.group(1)+'.png'))
+for p in Path('.').glob('att[0-9]'):
+    for test in json.loads((p/'manifest.json').read_text()):
+        for item in test['attachments']:
+            name=item.get('suggestedHumanReadableName','')
+            match=re.search('flight-([a-z-]+)',name)
+            if match and item['exportedFileName'].endswith('.png'):
+                shutil.copyfile(p/item['exportedFileName'],out/(match.group(1)+'.png'))
 print('Screenshots', sorted(f.name for f in out.glob('*.png')))
 PY
 if [[ "$result_code" != 0 ]]; then exit "$result_code"; fi

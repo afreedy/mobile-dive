@@ -1,0 +1,356 @@
+// Offline. The engines are stand-ins, so nobody's allowance is used.
+import { Antigravity, group } from './antigravity.mjs';
+import { Claude, content, isContinuation, reason } from './claude.mjs';
+import { Codex } from './codex.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { connect } from 'node:net';
+import { randomUUID } from 'node:crypto';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { close, open, Door } from './seal.mjs';
+import { serve, tag } from './mac.mjs';
+
+const key = Buffer.alloc(32, 5);
+const question = (more = {}, id = randomUUID()) => ({ kind: 'plan', id, at: Math.floor(Date.now() / 1000), model: 'fake:one', rules: 'r', messages: [{ owner: true, text: 'hi' }], ...more });
+const engines = {
+  fake: { async *plan({ model }) { if (model === 'broke') throw new Error('allowance'); if (model === 'odd') throw new Error('a private sentence'); yield 'a'; yield 'b'; }, choices: async () => [{ id: 'one', name: 'One', efforts: ['low'] }] },
+  slow: { async *plan(_, signal) { yield 'x'; await new Promise(go => signal.addEventListener('abort', go)); engines.stopped = true; } },
+};
+async function ask(port, line, id) {
+  return new Promise(done => {
+    let all = '';
+    const link = connect(port, '127.0.0.1', () => link.write(line + '\n'));
+    link.on('data', data => { all += data; }); link.on('error', () => {});
+    link.on('close', () => done(all.split('\n').filter(Boolean).filter((l, i) => i || String(open(l, key, 'here')) !== '{}').map((l, i) => JSON.parse(open(l, key, `${id}:${i}`)))));
+  });
+}
+
+function makeFakeBin(dir, name, source) {
+  const file = join(dir, name);
+  writeFileSync(file, `#!/usr/bin/env node\n${source}\n`, { mode: 0o755 });
+  chmodSync(file, 0o755);
+  return file;
+}
+
+test('the bridge answers its phone and nobody else', { timeout: 10_000 }, async t => {
+  const server = serve(key, engines).listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await new Promise(go => server.once('listening', go));
+  const { port } = server.address(), send = (body, k = key) => ask(port, close(Buffer.from(JSON.stringify(body)), k, 'ask'), body.id);
+  assert.deepEqual(await send(question()), [{ text: 'a' }, { text: 'b' }, { done: true }]);
+  assert.deepEqual(await send(question({ kind: 'models' })), [{ models: ['fake:one'], choices: [{ maker: 'fake', id: 'fake:one', name: 'One', efforts: ['low'] }] }, { done: true }]);
+  assert.deepEqual(await send(question({ model: 'fake:broke' })), [{ error: 'allowance' }]);
+  assert.deepEqual(await send(question({ model: 'fake:odd' })), [{ error: 'service' }], 'no words of an error leave the Mac');
+  for (const model of ['none:x', 'fake:--dangerously; rm', 'constructor:x']) assert.deepEqual(await send(question({ model })), [{ error: 'model' }]);
+  assert.deepEqual(await send(question(), Buffer.alloc(32, 6)), [], 'another key gets silence');
+  assert.deepEqual(await ask(port, 'hello', ''), []);
+  const slow = question({ model: 'slow:x' }), link = connect(port, '127.0.0.1', () => link.write(close(Buffer.from(JSON.stringify(slow)), key, 'ask') + '\n'));
+  let seen = '';
+  await new Promise(go => link.on('data', data => { seen += data; if (seen.split('\n').length > 2) go(); }));
+  link.destroy();
+  for (let i = 0; i < 100 && !engines.stopped; i++) await new Promise(go => setTimeout(go, 10));
+  assert.ok(engines.stopped, 'hanging up stops the model');
+});
+
+test('persistent keep-alive connections, warm pre-warming, and replay protection', { timeout: 10_000 }, async t => {
+  const warmed = [], sessions = [];
+  const wrapped = {
+    async engine(id = 'main') {
+      return {
+        warm(opts) { warmed.push({ account: id, ...opts }); },
+      };
+    },
+    async *plan(ask) {
+      sessions.push(ask.session ?? null);
+      yield 'ok:' + ask.messages.at(-1).text;
+    },
+    choices: async () => [{ id: 'one', name: 'One', efforts: ['low'] }],
+  };
+  const server = serve(key, { fake: wrapped }).listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await new Promise(go => server.once('listening', go));
+  const { port } = server.address();
+
+  const link = connect(port, '127.0.0.1');
+  t.after(() => link.destroy());
+  let buf = '';
+  const lines = [];
+  let waitLine = null;
+  link.on('data', chunk => {
+    buf += chunk;
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx);
+      buf = buf.slice(idx + 1);
+      if (waitLine) { const r = waitLine; waitLine = null; r(line); }
+      else lines.push(line);
+    }
+  });
+  const nextLine = () => lines.length ? Promise.resolve(lines.shift()) : new Promise(go => { waitLine = go; });
+
+  // Single greeting on connect.
+  assert.equal(String(open(await nextLine(), key, 'here')), '{}');
+
+  const sendKeep = async body => {
+    const sealed = close(Buffer.from(JSON.stringify({ ...body, keep: true })), key, 'ask');
+    link.write(sealed + '\n');
+    const out = [];
+    for (let i = 0; ; i++) {
+      const msg = JSON.parse(open(await nextLine(), key, `${body.id}:${i}`));
+      out.push(msg);
+      if (msg.done || msg.error) return out;
+    }
+  };
+
+  // 1. Warm request over persistent socket (with account resolution through Accounts-like wrapper).
+  const w = question({ kind: 'warm', model: 'fake:one', effort: 'low', rules: 'SYS', accounts: { fake: 'work' } });
+  delete w.messages;
+  assert.deepEqual(await sendKeep(w), [{ done: true }]);
+  assert.deepEqual(warmed, [{ account: 'work', rules: 'SYS', model: 'one', effort: 'low' }]);
+
+  // 2. Two sequential plan requests over the SAME TCP socket, carrying session IDs.
+  const q1 = question({ session: 'sess-1', messages: [{ owner: true, text: 'first' }] });
+  assert.deepEqual(await sendKeep(q1), [{ text: 'ok:first' }, { done: true }]);
+  const q2 = question({ session: 'sess-1', messages: [{ owner: true, text: 'second' }] });
+  assert.deepEqual(await sendKeep(q2), [{ text: 'ok:second' }, { done: true }]);
+  assert.deepEqual(sessions, ['sess-1', 'sess-1']);
+
+  // 3. Invalid session ID is rejected cleanly while keeping socket alive.
+  assert.deepEqual(await sendKeep(question({ session: 'bad session!' })), [{ error: 'model' }]);
+
+  // 4. Replaying an old request ID on the persistent socket closes it immediately.
+  const closed = new Promise(go => link.once('close', go));
+  link.write(close(Buffer.from(JSON.stringify({ ...q1, keep: true })), key, 'ask') + '\n');
+  await closed;
+});
+
+test('Codex pre-warms spare threads and reuses threads across continuation turns', { timeout: 10_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-test-'));
+  const logFile = join(dir, 'events.jsonl');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = makeFakeBin(dir, 'fake-codex', `
+    import { createInterface } from 'node:readline';
+    import { appendFileSync } from 'node:fs';
+    let tid = 1, turnId = 1;
+    const log = e => appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(e) + '\\n');
+    createInterface({ input: process.stdin }).on('line', line => {
+      const m = JSON.parse(line);
+      log({ method: m.method, params: m.params });
+      if (m.method === 'initialize') {
+        process.stdout.write(JSON.stringify({ id: m.id, result: {} }) + '\\n');
+      } else if (m.method === 'thread/start') {
+        const id = 'th-' + (tid++);
+        process.stdout.write(JSON.stringify({ id: m.id, result: { thread: { id } } }) + '\\n');
+      } else if (m.method === 'thread/unsubscribe') {
+        process.stdout.write(JSON.stringify({ id: m.id, result: {} }) + '\\n');
+      } else if (m.method === 'turn/start') {
+        const id = 'tu-' + (turnId++);
+        process.stdout.write(JSON.stringify({ id: m.id, result: {} }) + '\\n');
+        process.stdout.write(JSON.stringify({ method: 'turn/started', params: { threadId: m.params.threadId, turn: { id } } }) + '\\n');
+        const reply = '{"do":"tap","on":"' + m.params.threadId + '"}';
+        process.stdout.write(JSON.stringify({ method: 'item/agentMessage/delta', params: { threadId: m.params.threadId, delta: reply } }) + '\\n');
+        process.stdout.write(JSON.stringify({ method: 'turn/completed', params: { threadId: m.params.threadId, turn: { id, status: 'completed' } } }) + '\\n');
+      }
+    });
+  `);
+
+  const codex = new Codex({ command: bin });
+  t.after(() => codex.close());
+
+  // Warm should pre-start app-server + 2 spare threads.
+  codex.warm({ rules: 'R', model: 'gpt-test', effort: 'low' });
+  await Promise.all(codex.spares.map(s => s.promise));
+  assert.equal(codex.spares.length, 2);
+
+  const collect = async args => {
+    let out = '';
+    for await (const chunk of codex.plan(args, new AbortController().signal)) out += chunk;
+    return out;
+  };
+
+  // Turn 1 uses spare th-1.
+  const r1 = await collect({ rules: 'R', model: 'gpt-test', effort: 'low', session: 'call-1', messages: [{ owner: true, text: 'The owner says: hi\nThe screen now:' }] });
+  assert.equal(r1, '{"do":"tap","on":"th-1"}');
+
+  // Turn 2 continues call-1 (note PlanCall strips "\nThe screen now:" when saving to history).
+  const r2 = await collect({
+    rules: 'R', model: 'gpt-test', effort: 'low', session: 'call-1',
+    messages: [
+      { owner: true, text: 'The owner says: hi' },
+      { owner: false, text: r1 },
+      { owner: true, text: 'What happened: ok. Plan what is left:' },
+    ],
+  });
+  assert.equal(r2, '{"do":"tap","on":"th-1"}', 'reused the exact same Codex thread');
+
+  // Turn 3 with mismatched history (dropped assistant turn) must NOT reuse th-1.
+  const r3 = await collect({
+    rules: 'R', model: 'gpt-test', effort: 'low', session: 'call-1',
+    messages: [
+      { owner: true, text: 'The owner says: hi' },
+      { owner: false, text: '{"do":"say","text":"I stopped there"}' },
+      { owner: true, text: 'New request' },
+    ],
+  });
+  assert.notEqual(r3, '{"do":"tap","on":"th-1"}', 'mismatched prefix starts a fresh spare thread');
+
+  const events = readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  const turnStarts = events.filter(e => e.method === 'turn/start');
+  assert.equal(turnStarts[0].params.threadId, 'th-1');
+  assert.equal(turnStarts[1].params.threadId, 'th-1');
+  assert.equal(turnStarts[1].params.input[0].text, 'What happened: ok. Plan what is left:', 'continuation sends only delta text');
+  assert.match(turnStarts[2].params.input[0].text, /EARLIER IN THIS CALL/, 'fresh thread sends full flattened history');
+});
+
+test('Claude keeps a 2-process warm pool, reuses live stream-json process, and falls back if it exits', { timeout: 10_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'claude-test-'));
+  const logFile = join(dir, 'claude.jsonl');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = makeFakeBin(dir, 'fake-claude', `
+    import { createInterface } from 'node:readline';
+    import { appendFileSync } from 'node:fs';
+    const pid = process.pid;
+    let count = 0;
+    appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ event: 'spawn', pid }) + '\\n');
+    createInterface({ input: process.stdin }).on('line', line => {
+      const msg = JSON.parse(line);
+      count++;
+      const text = msg.message.content.find(p => p.type === 'text').text;
+      appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ event: 'turn', pid, count, text }) + '\\n');
+      if (text.includes('DIE_ON_REUSE') && count > 1) { process.exit(1); }
+      const out = '{"do":"tap","on":"pid-' + pid + '-t' + count + '"}';
+      process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: out } } }) + '\\n');
+      process.stdout.write(JSON.stringify({ type: 'stream_event', event: { type: 'message_stop' } }) + '\\n');
+      process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', is_error: false }) + '\\n');
+    });
+  `);
+
+  const claude = new Claude({ command: bin });
+  t.after(() => claude.close());
+
+  claude.warm({ rules: 'R', model: 'sonnet', effort: 'low' });
+  assert.equal(claude.spares.length, 2, 'two warm spares booted ahead of time');
+  const warmPids = claude.spares.map(p => p.child.pid);
+
+  const collect = async args => {
+    let out = '';
+    for await (const chunk of claude.plan(args, new AbortController().signal)) out += chunk;
+    return out;
+  };
+
+  // Turn 1 pops warm spare #1 and immediately refills pool to 2.
+  const r1 = await collect({ rules: 'R', model: 'sonnet', effort: 'low', session: 'c-1', messages: [{ owner: true, text: 'first\nThe screen now:' }] });
+  assert.equal(r1, `{"do":"tap","on":"pid-${warmPids[0]}-t1"}`);
+  assert.equal(claude.spares.length, 2, 'pool immediately refilled to 2');
+
+  // Turn 2 reuses the SAME live claude process with delta text only!
+  const r2 = await collect({
+    rules: 'R', model: 'sonnet', effort: 'low', session: 'c-1',
+    messages: [{ owner: true, text: 'first' }, { owner: false, text: r1 }, { owner: true, text: 'second' }],
+  });
+  assert.equal(r2, `{"do":"tap","on":"pid-${warmPids[0]}-t2"}`, 'reused live stream-json claude process');
+
+  // Turn 3 simulates the reused process crashing before emitting tokens -> transparently falls back to warm spare #2!
+  const r3 = await collect({
+    rules: 'R', model: 'sonnet', effort: 'low', session: 'c-1',
+    messages: [
+      { owner: true, text: 'first' }, { owner: false, text: r1 },
+      { owner: true, text: 'second' }, { owner: false, text: r2 },
+      { owner: true, text: 'DIE_ON_REUSE' },
+    ],
+  });
+  assert.equal(r3, `{"do":"tap","on":"pid-${warmPids[1]}-t1"}`, 'fell back cleanly to warm spare #2');
+
+  const events = readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  const turns = events.filter(e => e.event === 'turn');
+  assert.equal(turns[1].text, 'second', 'reused Claude turn received only delta text');
+  assert.match(turns[3].text, /EARLIER IN THIS CALL[\s\S]*DIE_ON_REUSE/, 'fallback spare received full history');
+});
+
+test('Antigravity pre-warms spare sessions and reuses sessions on continuation turns', { timeout: 10_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-test-'));
+  const logFile = join(dir, 'agy.jsonl');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = makeFakeBin(dir, 'fake-agy', `
+    import { createInterface } from 'node:readline';
+    import { appendFileSync } from 'node:fs';
+    let sid = 1;
+    const log = e => appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(e) + '\\n');
+    createInterface({ input: process.stdin }).on('line', line => {
+      const m = JSON.parse(line);
+      log({ method: m.method, params: m.params });
+      if (m.method === 'initialize') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: {} }) + '\\n');
+      } else if (m.method === 'session/new') {
+        const sessionId = 'ag-' + (sid++);
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { sessionId, models: { availableModels: [{ modelId: 'g-4-low', name: 'G (Low)' }] } } }) + '\\n');
+      } else if (m.method === 'session/set_model' || m.method === 'session/close') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: {} }) + '\\n');
+      } else if (m.method === 'session/prompt') {
+        const text = '{"do":"tap","on":"' + m.params.sessionId + '"}';
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: m.params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } }) + '\\n');
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn' } }) + '\\n');
+      }
+    });
+  `);
+
+  const agy = new Antigravity({ command: bin });
+  t.after(() => agy.close());
+
+  agy.warm({ rules: 'R', model: 'g-4-low', effort: 'low' });
+  await new Promise(go => setTimeout(go, 80));
+  await Promise.all(agy.spares.map(s => s.id));
+  assert.equal(agy.spares.length, 2);
+
+  const collect = async args => {
+    let out = '';
+    for await (const chunk of agy.plan(args, new AbortController().signal)) out += chunk;
+    return out;
+  };
+
+  const r1 = await collect({ rules: 'R', model: 'g-4-low', effort: 'low', session: 'a-1', messages: [{ owner: true, text: 'hello\nThe screen now:' }] });
+  assert.equal(r1, '{"do":"tap","on":"ag-1"}');
+
+  const r2 = await collect({
+    rules: 'R', model: 'g-4-low', effort: 'low', session: 'a-1',
+    messages: [{ owner: true, text: 'hello' }, { owner: false, text: r1 }, { owner: true, text: 'next step' }],
+  });
+  assert.equal(r2, '{"do":"tap","on":"ag-1"}', 'reused the same ACP session');
+
+  const prompts = readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(e => e.method === 'session/prompt');
+  assert.equal(prompts[0].params.prompt.length, 2, 'first turn sends rules + user text');
+  assert.equal(prompts[1].params.prompt.length, 1, 'continuation omits duplicate rules');
+  assert.equal(prompts[1].params.prompt[0].text, 'next step', 'continuation sends only delta text');
+});
+
+test('the phone and the Mac agree on the announced name', () => assert.equal(tag(Buffer.alloc(32, 7)), '17b2760320b0a43a'));
+test('every level of a model is one choice', () => {
+  assert.deepEqual(group([{ modelId: 'g-4-high', name: 'G (High)' }, { modelId: 'g-4-low', name: 'G (Low)' }, { modelId: 'solo', name: 'Solo (Fast)' }]),
+    [{ id: 'g-4', name: 'G', efforts: ['low', 'high'] }, { id: 'solo', name: 'Solo (Fast)', efforts: [] }]);
+});
+test('a question counts once and only now', () => {
+  const door = new Door(key), line = close(Buffer.from(JSON.stringify(question())), key, 'ask');
+  door.read(line);
+  assert.throws(() => door.read(line));
+  assert.throws(() => door.read(close(Buffer.from(JSON.stringify(question({ at: Math.floor(Date.now() / 1000) - 600 }))), key, 'ask')));
+});
+test('one message carries the call so far and the newest picture', () => {
+  const parts = content([{ owner: true, text: 'first' }, { owner: false, text: 'plan' }, { owner: true, text: 'last', image: 'AAAA' }]);
+  assert.equal(parts[0].source.data, 'AAAA');
+  assert.match(parts[1].text, /first[\s\S]*Your plan:\nplan[\s\S]*NOW\nlast$/);
+  assert.equal(reason('You have hit your limit'), 'allowance');
+});
+test('continuation matching normalizes PlanCall history and rejects partial/dropped turns', () => {
+  assert.ok(isContinuation(
+    [{ owner: true, text: 'The owner says: hi\nThe screen now:' }],
+    '```json\n{"do":"open","app":"Settings"}\n```\n',
+    [{ owner: true, text: 'The owner says: hi' }, { owner: false, text: '{"do":"open","app":"Settings"}' }, { owner: true, text: 'next' }],
+  ));
+  assert.ok(!isContinuation(
+    [{ owner: true, text: 'The owner says: hi\nThe screen now:' }],
+    '{"do":"open","app":"Settings"}\n{"do":"tap","on":"Display"}',
+    [{ owner: true, text: 'The owner says: hi' }, { owner: false, text: '{"do":"open","app":"Settings"}' }, { owner: true, text: 'next' }],
+  ), 'partial step execution rejects reuse');
+});

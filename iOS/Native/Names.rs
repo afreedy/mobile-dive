@@ -1,6 +1,7 @@
 // Resolve only an exact, unambiguous display name on the already paired device.
-// No identifiers supplied by the remote party. No app list crosses the FFI or
-// outlives the session: names are read once, kept here and matched here.
+// No identifiers supplied by the remote party. Names are read once, kept here
+// and matched here. Only the labels are handed to this app, for its speech
+// recognition on the phone, and never to a service.
 use super::*;
 use idevice::{core_device::AppServiceClient, installation_proxy::InstallationProxyClient};
 use plist::Value;
@@ -117,6 +118,16 @@ pub unsafe extern "C" fn flight_names_load(names:*mut FlightNames, device:*mut R
     let mut kept=names.0.lock().unwrap_or_else(|e|e.into_inner());
     if kept.is_none() {*kept=fetch(device,2200).map(|list|(Instant::now(),list));}
     kept.is_some()
+}
+/// The labels, one on each line. Null before the list was read.
+/// # Safety
+/// The handle is live. The caller frees the answer with rr_string_free.
+#[no_mangle]
+pub unsafe extern "C" fn flight_names_labels(names:*mut FlightNames)->*mut c_char {
+    let Some(names)=(unsafe{names.as_ref()}) else {return std::ptr::null_mut()};
+    let kept=names.0.lock().unwrap_or_else(|e|e.into_inner());
+    let Some((_,list))=kept.as_ref() else {return std::ptr::null_mut()};
+    CString::new(list.iter().map(|(label,_,_)|label.as_str()).collect::<Vec<_>>().join("\n")).map_or(std::ptr::null_mut(),CString::into_raw)
 }
 /// # Safety
 /// Both handles are live. Name is a NUL-terminated label.

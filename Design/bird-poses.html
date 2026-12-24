@@ -1,0 +1,6 @@
+<!doctype html><meta charset=utf-8><body style="margin:0;background:#5b82bd;font:14px sans-serif;color:#fff;width:1500px;display:flex;flex-wrap:wrap"><script type=module>
+import {makeBird} from './bird.js'; import {bird} from './assets.js'
+const im=new Image; im.src=bird; await im.decode()
+const P={photo:{},up:{lift:.8},down:{lift:-.8},'beat a':{flap:.8,phase:1.6},'beat b':{flap:.8,phase:3},'beat c':{flap:.8,phase:4.7},'fold .3':{fold:.3},'fold .6':{fold:.6},'fold 1':{fold:1},'fold 1.4':{fold:1.4,tail:-.25},'dive':{fold:1.25,tail:-.3,angle:1.9},'brake':{lift:.55,tail:.55},'listen':{head:.2,look:6},'listen b':{head:-.18}}
+for(const [n,p] of Object.entries(P)){const d=document.createElement('div');d.textContent=n;d.style.cssText='width:375px;height:270px';const c=document.createElement('canvas');c.style.cssText='width:375px;height:250px;display:block';d.append(c);document.body.append(d);makeBird(c,im)({x:187,y:115,width:330,w:375,h:250,dpr:2,...p})}
+</script>

@@ -1,0 +1,23 @@
+.kb{display:grid;grid-template-columns:auto minmax(0,1fr);gap:36px;align-items:center;color:var(--text)}
+.kb-fit{width:314px;height:682px;position:relative;flex:none}
+.kb-phone{width:393px;height:852px;border-radius:55px;overflow:hidden;position:absolute;transform:scale(.8);transform-origin:0 0;background:#4a74b4;user-select:none}
+.kb-phone *{box-sizing:border-box}
+.kb-phone img{max-width:none}
+.kb-layer,.kb-phone canvas{position:absolute;inset:0;width:393px;height:852px}
+.kb-serif{font-family:'KRS',Georgia,serif;font-weight:400;color:#fff;position:absolute;left:24px;width:345px;margin:0;letter-spacing:-.9px}
+.kb-grass{position:absolute;left:-24px;top:624px;width:444px;height:253px;transform-origin:50% 100%}
+.kb-cta{position:absolute;left:24px;top:744px;width:345px;height:60px;border-radius:30px;border:0;background:#f7f4ea;color:#142636;font:600 18px/1 -apple-system,system-ui,sans-serif;cursor:pointer}
+.kb-cta:active{transform:scale(.98)}
+.kb-cta:focus-visible,.kb-list button:focus-visible,.kb-play:focus-visible{outline:3px solid var(--blue);outline-offset:3px}
+.kb-status{position:absolute;top:19px;font:600 17px/22px -apple-system,system-ui,sans-serif}
+.kb-island{position:absolute;top:11px;left:50%;height:37px;margin:0;transform:translateX(-50%);border-radius:19px;background:#000;color:#fff;overflow:hidden;transition:width .45s cubic-bezier(.3,1.4,.5,1);font:600 15px/37px -apple-system,system-ui,sans-serif}
+.kb-island img{position:absolute;left:8px;top:2px;width:33px;height:33px;object-fit:contain}
+.kb-island span{position:absolute;right:13px;top:0;white-space:nowrap}
+.kb-set{position:absolute;inset:0;transition:background .5s,color .5s;font:400 17px/24px -apple-system,system-ui,sans-serif}
+.kb-set .card{position:absolute;left:16px;width:361px;border-radius:24px;transition:background .5s}
+.kb-list{display:flex;flex-direction:column;align-items:stretch;gap:2px;max-width:340px}
+.kb-list button{text-align:left;padding:12px 14px;border-radius:12px;border:0;background:none;color:var(--secondary);cursor:pointer;font:inherit}
+.kb-list button b{display:block;font-weight:600;color:var(--text)}
+.kb-list button[aria-pressed=true]{background:var(--control)}
+.kb-play{margin:0 0 14px;padding:11px 18px;border-radius:22px;border:0;background:var(--blue,#0b58cf);color:#fff;font:inherit;font-weight:600;cursor:pointer}
+@media(max-width:600px){.kb{grid-template-columns:1fr;justify-items:center;gap:20px}.kb>div:last-child{width:100%;max-width:340px}}

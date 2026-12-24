@@ -32,11 +32,23 @@ import ImageIO
 private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     let videoQueue = DispatchQueue(label: "dive.display", qos: .userInitiated)
     let audioQueue = DispatchQueue(label: "dive.voice", qos: .userInteractive)
+    private final class Frame {
+        var pixels: CVPixelBuffer?
+        let shape: Shape
+        var rendered: CGImage?
+        var pose: ScreenPose?
+        init(pixels: CVPixelBuffer, shape: Shape) {
+            self.pixels = pixels
+            self.shape = shape
+        }
+    }
+
     private let audio = CaptureAudio()
     private let fail: (String?, String?) -> Void
     private let lock = NSLock()
+    private let renderLock = NSLock()
     private var sink: ((Data) -> Void)?
-    private var current: CGImage?
+    private var current: Frame?
     private var videoAt = 0.0
     private var audioAt = 0.0
     private var peak: Float = 0
@@ -52,14 +64,13 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         var marked = 0
         var content = [CGRect]()
     }
-    // Only accessed on videoQueue. A trailing render preserves the last
+    // Only accessed on videoQueue. A trailing notify preserves the last
     // visual change in a burst even if the display goes completely idle.
-    private var pending: (CVPixelBuffer, TimeInterval, Shape)?
     /// The newest frame, kept on a phone that folds. The fold may be noticed
     /// after it arrived, and a still screen sends no other.
     private var newest: (CVPixelBuffer, Shape)?
-    private var scheduled = false
-    private var nextRender = 0.0
+    private var notifyScheduled = false
+    private var nextNotify = 0.0
     private let renderer = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
     private let space = CGColorSpace(name: CGColorSpace.sRGB)!
 
@@ -75,12 +86,67 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         lock.withLock { shown = pose }
         videoQueue.async { [self] in
             guard let (pixels, shape) = newest else { return }
-            pending = (pixels, now, shape)
-            render()
+            let t = now
+            let frame = Frame(pixels: pixels, shape: shape)
+            let change = lock.withLock { () -> (@Sendable () -> Void)? in
+                guard sink != nil else { return nil }
+                current = frame
+                videoAt = t
+                if audioAt > 0 { firstTracks?.yield(()) }
+                return changed
+            }
+            nextNotify = t + 1.0 / 15
+            change?()
         }
     }
 
-    var latestFrame: CGImage? { lock.withLock { current } }
+    var hasFrame: Bool { lock.withLock { current != nil } }
+    var latestFrame: CGImage? {
+        let fast: (done: Bool, image: CGImage?) = lock.withLock {
+            guard sink != nil, let frame = current else { return (true, nil) }
+            if let image = frame.rendered, frame.pose == shown { return (true, image) }
+            return (false, nil)
+        }
+        if fast.done { return fast.image }
+        return renderLock.withLock {
+            let work: (frame: Frame, pixels: CVPixelBuffer, pose: ScreenPose?)? = lock.withLock {
+                guard sink != nil, let frame = current else { return nil }
+                if frame.rendered != nil && frame.pose == shown { return nil }
+                guard let pixels = frame.pixels else { return nil }
+                return (frame, pixels, shown)
+            }
+            guard let (frame, pixels, activePose) = work else {
+                return lock.withLock {
+                    guard sink != nil, let frame = current, frame.pose == shown else { return nil }
+                    return frame.rendered
+                }
+            }
+            // A software CIContext works after a switch to another app, where the
+            // system may revoke GPU access. The stream normally scales at source.
+            let image = CIImage(cvPixelBuffer: pixels)
+            let scaled: CIImage
+            if let activePose, activePose.folds {
+                scaled = screen(image, frame.shape, pose: activePose)
+            } else {
+                let ratio = min(1, 1536 / image.extent.height)
+                scaled = ratio < 1 ? image.transformed(by: CGAffineTransform(scaleX: ratio, y: ratio)) : image
+            }
+            guard let output = renderer.createCGImage(scaled, from: scaled.extent.integral,
+                                                       format: .RGBA8, colorSpace: space) else {
+                finish("Couldn’t read the screen. Stop sharing and try again.")
+                return nil
+            }
+            return lock.withLock {
+                guard sink != nil, current != nil else { return nil }
+                if current === frame && shown == activePose {
+                    frame.rendered = output
+                    frame.pose = activePose
+                    if activePose?.folds != true { frame.pixels = nil }
+                }
+                return output
+            }
+        }
+    }
     var lastFrameAt: Double { lock.withLock { videoAt } }
     var lastAudioAt: Double { lock.withLock { audioAt } }
     var level: Float { lock.withLock { peak } }
@@ -177,7 +243,6 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             case .idle: return
             case .stopped: finish(nil); return
             case .blank, .suspended:
-                pending = nil
                 newest = nil
                 lock.withLock { current = nil; videoAt = 0 }
                 return
@@ -198,13 +263,30 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             }
         }
         let t = now
-        pending = (pixels, t, shape)
-        guard !scheduled else { return }
-        if t >= nextRender {
-            render()
-        } else {
-            scheduled = true
-            videoQueue.asyncAfter(deadline: .now() + (nextRender - t)) { [weak self] in self?.render() }
+        let frame = Frame(pixels: pixels, shape: shape)
+        let change = lock.withLock { () -> (@Sendable () -> Void)? in
+            guard sink != nil else { return nil }
+            current = frame
+            videoAt = t
+            if audioAt > 0 { firstTracks?.yield(()) }
+            return changed
+        }
+        guard let change else { return }
+        if t >= nextNotify {
+            nextNotify = t + 1.0 / 15
+            change()
+        } else if !notifyScheduled {
+            notifyScheduled = true
+            videoQueue.asyncAfter(deadline: .now() + (nextNotify - t)) { [weak self] in
+                guard let self else { return }
+                self.notifyScheduled = false
+                self.nextNotify = self.now + 1.0 / 15
+                let trailing = self.lock.withLock { () -> (@Sendable () -> Void)? in
+                    guard self.sink != nil, self.current != nil else { return nil }
+                    return self.changed
+                }
+                trailing?()
+            }
         }
     }
 
@@ -254,36 +336,6 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     }
 
     private func described(_ text: String) { lock.withLock { detail = text } }
-
-    private func render() {
-        scheduled = false
-        guard let (pixels, when, shape) = pending, live else { pending = nil; return }
-        pending = nil
-        nextRender = now + 1.0 / 24
-        // A software CIContext works after a switch to another app, where the
-        // system may revoke GPU access. The stream normally scales at source.
-        let image = CIImage(cvPixelBuffer: pixels)
-        let scaled: CIImage
-        if let pose, pose.folds {
-            scaled = screen(image, shape, pose: pose)
-        } else {
-            let ratio = min(1, 1536 / image.extent.height)
-            scaled = image.transformed(by: CGAffineTransform(scaleX: ratio, y: ratio))
-        }
-        guard let output = renderer.createCGImage(scaled, from: scaled.extent.integral,
-                                                   format: .RGBA8, colorSpace: space) else {
-            finish("Couldn’t read the screen. Stop sharing and try again.")
-            return
-        }
-        let change = lock.withLock { () -> (@Sendable () -> Void)? in
-            guard sink != nil else { return nil }
-            current = output
-            videoAt = when
-            if audioAt > 0 { firstTracks?.yield(()) }
-            return changed
-        }
-        change?()
-    }
 }
 
 /// One instance per deliberate press of Start. Stopping never reopens the
@@ -297,6 +349,7 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     var onPicker: (() -> Void)?
     var onReady: (() -> Void)?
     var onEnd: ((String?) -> Void)?
+    var hasFrame: Bool { media?.hasFrame ?? false }
     var latestFrame: CGImage? { media?.latestFrame }
     var lastFrameAt: TimeInterval { media?.lastFrameAt ?? 0 }
     var lastAudioAt: TimeInterval { media?.lastAudioAt ?? 0 }
@@ -375,7 +428,7 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             }
             guard let self, stage == .permission else { return }
             guard granted else {
-                let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Mobile Dive"
+                let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Kestrel"
                 end("Allow Microphone in Settings → Apps → \(name).")
                 return
             }
@@ -411,7 +464,7 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         Task { @MainActor [weak self] in
             guard let self, observing, stage != .ended else { return }
             guard filter.style == .display else { end("Choose Share Entire Screen to control other apps."); return }
-            guard filter.isMicrophoneEnabled else { end("Turn on Microphone in the sharing panel and try again."); return }
+            guard filter.isMicrophoneEnabled else { end("In the sharing panel, turn on Microphone first. Then choose Share Entire Screen."); return }
             guard stage == .picker else { return }
             guard UIApplication.shared.isProtectedDataAvailable else { end(nil); return }
             if onApproval != nil {
@@ -435,7 +488,7 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
               filter.style == .display, filter.isMicrophoneEnabled else { end(nil); return }
         do { try onApproval() }
         catch {
-            end("Allow Live Activities for Mobile Dive to start a call from Control Center.")
+            end("Allow Live Activities for Kestrel to start a call from Control Center.")
             return
         }
         stage = .starting
@@ -509,7 +562,7 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
                     // During an app switch iOS may suspend the display briefly.
                     // The sink drops its old frame immediately. Allow recovery
                     // without relying on new frames while the display is idle.
-                    if stage == .live && latestFrame == nil {
+                    if stage == .live && !hasFrame {
                         if unavailableSince == nil { unavailableSince = now }
                     } else {
                         unavailableSince = nil
@@ -630,6 +683,7 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     func startApprovedCapture() async {}
     var onReady: (() -> Void)?
     var onEnd: ((String?) -> Void)?
+    let hasFrame = false
     let latestFrame: CGImage? = nil
     let lastFrameAt: TimeInterval = 0
     let lastAudioAt: TimeInterval = 0

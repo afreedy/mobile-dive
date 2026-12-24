@@ -1,5 +1,7 @@
 <p align="center"><img src="Website/public/dive.png" alt="" width="86"></p>
-<h1 align="center">Mobile Dive</h1>
+<h1 align="center">Kestrel</h1>
+
+<p align="center">A fork of Mobile Dive. The app on the iPhone is called Kestrel. Links, TestFlight and pictures below are for the original.</p>
 <p align="center">Talk to Skydive and watch it tap, swipe, type and switch apps on your iPhone.</p>
 <p align="center"><a href="https://mobile-dive.web.app/">Website</a> · <a href="https://testflight.apple.com/join/v1aUvTQM">TestFlight</a> · <a href="https://mobile-dive.web.app/#setup">Setup</a> · <a href="Docs/Development.md">Build from source</a></p>
 
@@ -10,6 +12,10 @@
 </p>
 
 **Starting with 1.0 (14), Mobile Dive runs on the iPhone itself.** If TestFlight still offers build 11, wait for the standalone update. Updating replaces the previous companion. You’ll set up your phone again. [Previous companion source](https://github.com/PallavAg/mobile-dive/tree/eaf5c9b414c2580a1f7b176abfa00a6922f8db22).
+
+## This fork
+
+A fork of [PallavAg/mobile-dive](https://github.com/PallavAg/mobile-dive) that runs on **any AI you already pay for**: your ChatGPT plan, Claude Code or Codex on your Mac, an API key, or a server at home. Speech stays on the iPhone, and the model writes whole plans instead of one tap at a time. [How it works](Docs/Planner.md). It isn't on TestFlight. The steps and links below describe the original, which is still included under Settings → Your AI → Skydive.
 
 ## First call
 

@@ -52,7 +52,9 @@ enum FlightPort {
     }
 
     /// Reads service records only. It opens no connection to any device.
-    static func look(timeout: Double = 2.5) async -> Hints {
+    /// Loopback records resolve in milliseconds; cap the fallback wait so
+    /// cold-boot startups don't stall for seconds when nothing advertises on lo0.
+    static func look(timeout: Double = 0.9) async -> Hints {
         await withCheckedContinuation { reply in
             let search = PortSearch { reply.resume(returning: $0) }
             search.start(timeout: timeout)
@@ -62,7 +64,7 @@ enum FlightPort {
 
 /// All state is confined to one queue, which also delivers every callback.
 private final class PortSearch: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "Mobile Dive • pairing port")
+    private let queue = DispatchQueue(label: "Kestrel • pairing port")
     private let loopback = if_nametoindex("lo0")
     private var refs = [DNSServiceRef]()
     private var hints = FlightPort.Hints()
@@ -128,7 +130,7 @@ private final class PortSearch: @unchecked Sendable {
 
 /// Whether this phone already reaches itself at 10.7.0.1 through a VPN the
 /// owner is running. Clash, sing-box, Surge and similar apps can do this next
-/// to a normal connection, so Mobile Dive doesn't have to replace them.
+/// to a normal connection, so Kestrel doesn't have to replace them.
 enum LoopbackProbe {
     static let peer = "10.7.0.1"
 

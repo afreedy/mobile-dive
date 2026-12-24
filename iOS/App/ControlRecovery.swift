@@ -21,13 +21,21 @@ struct ControlRecovery {
     }
 }
 
-/// A call lasts for as long as its owner has something to ask. Two minutes with
-/// nothing to do end it, so a forgotten one doesn't go on sharing the screen.
+/// How long a call goes on with nothing to do, so a forgotten one doesn't share the
+/// screen for good. iOS asks its owner again for every new call, so that shouldn't
+/// be soon. With the planner nothing leaves the phone in between. Skydive and the
+/// mix stream the microphone all along, so theirs is short until its owner says so.
 enum QuietLimit {
-    static let seconds = 120.0
+    static let key = "flight.stayMinutes"
+    /// What was chosen, in minutes. Below zero nothing was, and zero is no limit.
+    static func minutes(_ saved: Int, _ brain: Brain) -> Int { saved >= 0 ? saved : brain == .plan ? 30 : 2 }
+    static func seconds(_ brain: Brain, in store: UserDefaults = .standard) -> Double {
+        let minutes = minutes(store.object(forKey: key) as? Int ?? -1, brain)
+        return minutes == 0 ? .infinity : Double(minutes) * 60
+    }
     /// Sound at the microphone may be the next request, so it gets a little
     /// longer. A television can't hold the call open.
-    static func over(_ quiet: Double, sound: Bool) -> Bool { quiet >= seconds + (sound ? 10 : 0) }
+    static func over(_ quiet: Double, sound: Bool, limit: Double) -> Bool { quiet >= limit + (sound ? 10 : 0) }
 }
 
 /// Another app can take the microphone for a moment: a video starting, Siri, an

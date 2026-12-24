@@ -1,6 +1,11 @@
 Mobile Dive
 Copyright 2026 PallavAg
 
+This copy is a fork, changed in 2026: the planner, its providers, on-device speech and
+the Mac bridge (iOS/App/Planner, Bridge, Tests/Live, Tests/Flight/Plan.*) were added, and
+the app was adapted to use them. It was redesigned and is called Kestrel. Those parts are
+under the same Apache License, Version 2.0.
+
 Original Mobile Dive code is licensed under the Apache License, Version 2.0, in LICENSE.
 Code published before this change, up to 1.0 (25), was released under the MIT license and
 stays available under it. Third-party parts keep their own licenses, listed below.
@@ -50,7 +55,13 @@ an optional download from the community mirror at
 https://github.com/doronz88/DeveloperDiskImage/tree/03e4af735b4aed4139404f1ca3ad708033abca5a
 Apple's software terms apply separately to that download.
 
-Spoken replies use FluidAudio by FluidInference and Paradee-8M by Sahil Mahendrakar, distilled from Kokoro-82M by hexgrad, all under the Apache License 2.0. See iOS/App/DiveVoice-LICENSES.txt.
+Spoken replies use FluidAudio by FluidInference, Phonon-31M by Gradium with its voices, converted for Core ML by FluidInference, and Paradee-8M by Sahil Mahendrakar, distilled from Kokoro-82M by hexgrad, all under the Apache License 2.0. See iOS/App/DiveVoice-LICENSES.txt.
 
 Keyboard layouts are adapted from Unicode CLDR release 43, keyboards/osx.
 See iOS/App/Unicode-License.txt for the copyright notice and license.
+
+Kestrel pictures and fonts
+The bird is cut from "American Kestrel" by Andy Reago & Chrissy McClarren, CC BY 2.0
+(https://creativecommons.org/licenses/by/2.0/). Changes: background removed, colors and
+light adjusted, and the picture bent into poses.
+Roboto Serif and Inter are used under the SIL Open Font License 1.1, as subsets. See Docs/Licenses/Kestrel-fonts-OFL.txt.

@@ -10,10 +10,13 @@ typedef struct RRDevice RRDevice;
 // The context belongs to exactly one live, paired RRDevice. Free before
 // closing that device. One lookup at a time. Inputs may run on another thread
 // meanwhile. Return buffers use rr_string_free.
-// Only process identity is returned, never screen contents.
+// flight_context_read returns only a process identity, never screen contents.
 FlightContext *flight_context_new(void);
 void flight_context_free(FlightContext *);
 char *flight_context_read(FlightContext *, RRDevice *, uint32_t timeout_ms);
+// Names, places and switch states of the page in front, for plans checked on
+// this phone. Never what a field holds. Same rules as the call above.
+char *flight_elements_read(FlightContext *, RRDevice *, uint32_t timeout_ms);
 
 // Which of the phone's own screens is lit, its size and how it is turned. Safe
 // beside inputs. Notes a fold, so the next touch goes to the lit screen.
@@ -28,6 +31,7 @@ typedef struct FlightNames FlightNames;
 FlightNames *flight_names_new(void);
 void flight_names_free(FlightNames *);
 bool flight_names_load(FlightNames *, RRDevice *);
+char *flight_names_labels(FlightNames *);
 char *flight_resolve_application(FlightNames *, RRDevice *, const char *name);
 
 // Bring the app a process belongs to back to the front, or the Home Screen if

@@ -12,9 +12,9 @@ final class AppNames:@unchecked Sendable {
 /// Revocation uses the native cancellation flag so a pending gesture can
 /// release its contact.
 final class FlightDriver:@unchecked Sendable {
-    private let work=DispatchQueue(label:"Mobile Dive • paired device",qos:.userInitiated)
-    private let looks=DispatchQueue(label:"Mobile Dive • foreground",qos:.userInitiated)
-    private let labels=DispatchQueue(label:"Mobile Dive • app names",qos:.userInitiated)
+    private let work=DispatchQueue(label:"Kestrel • paired device",qos:.userInitiated)
+    private let looks=DispatchQueue(label:"Kestrel • foreground",qos:.userInitiated)
+    private let labels=DispatchQueue(label:"Kestrel • app names",qos:.userInitiated)
     let names:AppNames
     init(names:AppNames=AppNames()){self.names=names}
     private let link=TestRun()
@@ -166,6 +166,20 @@ final class FlightDriver:@unchecked Sendable {
     func current(budget:UInt32=950)async ->FlightScene? {
         await run(on:looks) {[self] in read(budget)}
     }
+    private struct Page:Decodable {
+        struct Item:Decodable {let words:String,x:Double,y:Double,w:Double,h:Double;let on:Bool?,picked:Bool?}
+        let ok:Bool,items:[Item]?
+    }
+    /// What iOS says is on the page in front. Takes turns with the foreground
+    /// lookups, and gives up early so they never wait long.
+    func elements(budget:UInt32=600)async->[ScreenItem]? {
+        await run(on:looks) { [self] in
+            guard !stopped,let context,let d=link.device,let raw=flight_elements_read(context,d,budget) else {return nil}
+            defer {rr_string_free(raw)}
+            guard let page=try? JSONDecoder().decode(Page.self,from:Data(bytes:raw,count:strnlen(raw,262144))),page.ok else {return nil}
+            return page.items?.map {ScreenItem(words:$0.words,box:CGRect(x:$0.x,y:$0.y,width:$0.w,height:$0.h),control:true,on:$0.on,picked:$0.picked ?? false)}
+        }
+    }
     func resolve(_ name:String)async->String? {
         guard LaunchName.valid(name) else {return nil}
         return await run(on:labels) {[self] in
@@ -188,6 +202,14 @@ final class FlightDriver:@unchecked Sendable {
             return TapReceipt.consume(rr_device_button(d,"home")){rr_string_free($0)} == .accepted ? .sent:.uncertain
         }
     }
+    /// What the apps on this iPhone are called. For its own speech recognition.
+    func appNames()async->[String] {
+        await run(on:labels) { [self] in
+            guard !stopped,let said=flight_names_labels(names.list) else {return []}
+            defer {rr_string_free(said)}
+            return String(cString:said).split(separator:"\n").map(String.init)
+        }
+    }
     /// Back to what was in front, known only by its process. The phone's own
     /// record says which app that is. Without an answer nothing moves.
     func bringBack(_ pid:Int32)async {
@@ -208,7 +230,9 @@ final class FlightDriver:@unchecked Sendable {
             switch input.staying {
             case .open:
                 guard let app else {return .changed}
-                p=rr_device_activate(d,app)
+                // Settings keeps the page it was left on. Opened anew it starts on
+                // its first page, so a plan can know the way from there.
+                p=app=="com.apple.Preferences" ? rr_device_launch(d,app):rr_device_activate(d,app)
             case let .tap(x,y):
                 let at=spot(CGPoint(x:x,y:y))
                 p=rr_device_tap(d,at.x,at.y)

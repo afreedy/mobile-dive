@@ -16,14 +16,14 @@ trap 'rm -rf "$work"' EXIT
  sed -n '/^    func waitForTracks()/,/^    }$/p; /^    @discardableResult func invalidate()/,/^    }$/p' iOS/App/Capture.swift
  echo '}'
 } > "$work/Session.swift"
-swiftc -swift-version 5 -parse-as-library iOS/App/{LaunchName,Channel,ControlRecovery,Brain,SessionNotices,ScreenFrame,TypingLayout,FlightPolicy,FlightOpening,FlightFault,OwnerAsk,ScreenScope,PilotAction}.swift "$work/Session.swift" -o "$work/check"
+swiftc -swift-version 5 -parse-as-library iOS/App/{LaunchName,Channel,ControlRecovery,Brain,Planner/Provider,SessionNotices,ScreenFrame,TypingLayout,FlightPolicy,FlightOpening,FlightFault,OwnerAsk,ScreenScope,PilotAction}.swift "$work/Session.swift" -o "$work/check"
 "$work/check"
-swiftc -swift-version 5 -parse-as-library iOS/App/{Brain,SessionNotices}.swift Tests/Flight/Notices.swift -o "$work/notices"
+swiftc -swift-version 5 -parse-as-library iOS/App/{Brain,Planner/Provider,SessionNotices}.swift Tests/Flight/Notices.swift -o "$work/notices"
 "$work/notices"
 {
  sed '$d' Tests/Flight/Recovery.swift
  sed -n '/^    private func ready(_ id:UUID)/,/^    private func tick(_ id:UUID)/p' iOS/App/FlightLive.swift | sed '$d'
  echo '}'
 } > "$work/Recovery.swift"
-swiftc -swift-version 5 -parse-as-library iOS/App/{LaunchName,Channel,ControlRecovery,TypingLayout,FlightPolicy,FlightOpening,Brain,SessionNotices,ScreenPose}.swift "$work/Recovery.swift" -o "$work/recovery"
+swiftc -swift-version 5 -parse-as-library iOS/App/{LaunchName,Channel,ControlRecovery,TypingLayout,FlightPolicy,FlightOpening,Brain,Planner/Provider,SessionNotices,ScreenPose}.swift "$work/Recovery.swift" -o "$work/recovery"
 "$work/recovery"

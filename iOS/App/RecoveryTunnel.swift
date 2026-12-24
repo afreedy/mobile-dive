@@ -7,7 +7,7 @@ import Foundation
 /// iOS runs one VPN at a time, so starting ours replaces the owner's. When a
 /// VPN they already run returns 10.7.0.1 to this phone, use it as it is.
 @MainActor final class RecoveryTunnel {
-    static let providerID=(Bundle.main.bundleIdentifier ?? "io.github.pallavag.skydive.live")+".route"
+    static let providerID=(Bundle.main.bundleIdentifier ?? "io.github.afreedy.mobiledive")+".route"
     private var session:NETunnelProviderSession?
     private(set) var shared=false
     /// Another VPN was up when ours started, so iOS has disconnected it.
@@ -46,6 +46,20 @@ import Foundation
             session=nil
         }
         shared=false
+        #if DIVE_BORROWED_VPN
+        // Free Apple accounts can't sign a VPN extension, so this build has
+        // none. Any VPN that returns 10.7.0.1 to this phone does the job.
+        let returns:Bool
+        if let loopback {returns=await loopback.value} else {returns=await LoopbackProbe.returns()}
+        self.loopback=nil
+        try Task.checkCancellation()
+        guard returns else {throw FlightFault.borrowedVPN}
+        shared=true
+        #else
+        try await startOwn(service:service,launch:launch)
+        #endif
+    }
+    private func startOwn(service:UInt16,launch:Launch) async throws {
         let manager:NETunnelProviderManager
         do {
             let current=try await Self.existing()
@@ -83,7 +97,7 @@ import Foundation
                 config.serverAddress="This iPhone"
                 config.disconnectOnSleep=true
                 manager.protocolConfiguration=config
-                manager.localizedDescription="Mobile Dive Local"
+                manager.localizedDescription="Kestrel Local"
             }
             if !manager.isEnabled || manager.isOnDemandEnabled {
                 manager.isOnDemandEnabled=false
@@ -159,12 +173,16 @@ import Foundation
         return true
     }
     func remove() async throws {
+        #if DIVE_BORROWED_VPN
+        return
+        #else
         guard let current=try await Self.existing() else {return}
         if !Self.idle(current.connection) {
             current.connection.stopVPNTunnel()
             guard await Self.settle(current.connection) else {throw FlightFault.vpnStop}
         }
         try await current.removeFromPreferences()
+        #endif
     }
 }
 

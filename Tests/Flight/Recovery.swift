@@ -43,6 +43,7 @@ class Feed {
     var lastApp:String?,outside:Int32=0,stranger:Int32?,stuck=false,switches=0
     var monitor:Task<Void,Never>?, pending=false,arriving=0.0,recovery=ControlRecovery(),recoveryCount=0,messages=[SessionNotices.Event]()
     lazy var notices=SessionNotices{self.messages.append($0)}
+    var quietLimit=120.0
     var ask:Int?,voice=Voice(),controls=Controls(),level:Float=0,askedAt=0.0,renewedAt=0.0
     /// The clock moves in steps, and says when the call was found forgotten.
     func quiet(from start:Double,to end:Double,_ each:(Double)->Void={_ in})->Double? {
@@ -79,7 +80,7 @@ class Feed {
         t.adopt(FlightScene(ok:true,pid:51),since:12)
         precondition(t.revision==3)
         // The app Skydive opened is forgotten once the owner opens another.
-        // Coming to Mobile Dive to answer isn't that.
+        // Coming to Kestrel to answer isn't that.
         let own=ProcessInfo.processInfo.processIdentifier
         t.arriving=0
         t.lastApp="a.b"

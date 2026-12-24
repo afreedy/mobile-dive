@@ -1,0 +1,7 @@
+<!doctype html><script type=module>
+import {makeBird} from './bird.js'; import {bird} from './assets.js'
+const im=new Image; im.src=bird; await im.decode()
+const P={glide:{lift:.1},up:{lift:.75,fold:.12,tail:.4,head:.16},hover:{lift:.1,fold:.12,tail:.4,head:.16},down:{lift:-.7,fold:.12,tail:.4,head:.16},fold:{fold:.6,angle:.7},dive:{fold:1.02,tail:-.28,angle:2.2},flick:{fold:.5,tail:-.2,angle:2.2},brake:{lift:.62,tail:.6,angle:-.1}}
+window.out={}
+for(const [n,p] of Object.entries(P)){const c=document.createElement('canvas');makeBird(c,im)({x:330,y:270,width:600,w:660,h:540,dpr:2,...p});out[n]=c.toDataURL('image/png')}
+</script>

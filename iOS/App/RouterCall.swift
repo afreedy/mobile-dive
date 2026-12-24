@@ -243,7 +243,7 @@ import Foundation
             let ok = await deliver([gesture])
             timings.append(String(format: "instant %@ %.2fs after the voice, took %.2fs", ok ? "done" : "failed", started - quietAt, now - started))
             if ok {
-                history.append(["role": "user", "content": "The owner says: " + words + "\n(Mobile Dive already did that by itself.)"])
+                history.append(["role": "user", "content": "The owner says: " + words + "\n(Kestrel already did that by itself.)"])
                 history.append(["role": "assistant", "content": "OK."])
                 onStep?(.success)
             } else if !Task.isCancelled { await serve(words, gate: Gate(open: true)) }
@@ -533,7 +533,7 @@ import Foundation
         request.httpMethod = "POST"
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Mobile Dive", forHTTPHeaderField: "X-Title")
+        request.setValue("Kestrel", forHTTPHeaderField: "X-Title")
         request.networkServiceType = .responsiveData
         request.httpBody = try JSONSerialization.data(withJSONObject: setup.body(messages, hands: hands, folds: capture?.pose?.folds == true))
         let looked = seen, started = now, sent = request
@@ -661,7 +661,7 @@ final class RouterEars: @unchecked Sendable {
     init(key: String, model: RouterSetup.Ears) {
         var request = URLRequest(url: URL(string: "wss://openrouter.ai/api/alpha/realtime?model=" + model.rawValue + Self.settings)!, timeoutInterval: 20)
         request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
-        request.setValue("Mobile Dive", forHTTPHeaderField: "X-Title")
+        request.setValue("Kestrel", forHTTPHeaderField: "X-Title")
         socket = session.webSocketTask(with: request)
         socket.maximumMessageSize = 1 << 20
     }

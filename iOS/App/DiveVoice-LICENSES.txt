@@ -1,6 +1,7 @@
 The optional spoken voice
 
 FluidAudio 0.18.8, Copyright FluidInference. Apache License 2.0.
+Phonon-31M and its voices by Gradium. Core ML conversion by FluidInference. Apache License 2.0.
 Paradee-8M v1.3 by Sahil Mahendrakar, distilled from Kokoro-82M by hexgrad. Core ML conversion by FluidInference. Apache License 2.0.
 English word lists from misaki by hexgrad. Apache License 2.0.
 The Apache License is in Apache-2.0.txt. The parts below are built into FluidAudio.

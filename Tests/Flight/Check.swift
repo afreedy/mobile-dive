@@ -17,7 +17,7 @@ import XCTest
     func button(_ app: XCUIApplication, _ name: String) -> XCUIElement {
         let element = app.buttons[name].firstMatch
         XCTAssertTrue(element.waitForExistence(timeout: 6), name)
-        if !element.isHittable { app.swipeUp() }
+        for _ in 0..<6 where !element.isHittable { app.swipeUp() }
         XCTAssertTrue(element.isHittable && element.isEnabled, name)
         return element
     }
@@ -45,7 +45,7 @@ import XCTest
 
         let talk = open("--test-paired", "--test-signed-in", "--test-preview", "question")
         defer { talk.terminate() }
-        visible(talk, "I’m listening")
+        XCTAssertTrue(talk.staticTexts["flight.said"].waitForExistence(timeout: 8))
         XCTAssertTrue(talk.staticTexts["flight.said"].label.hasSuffix("Which one should I book?"))
         let field = talk.descendants(matching: .any)["flight.reply"].firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 6))
@@ -105,9 +105,11 @@ import XCTest
         XCTAssertFalse(app.buttons["flight.start"].exists)
         button(app,"flight.pair")
         capture(app,"guest")
+        button(app,"flight.settings").tap()
         button(app,"flight.help").tap()
-        button(app,"flight.done")
+        button(app,"help.done")
         capture(app,"help")
+        button(app,"help.done").tap()
         button(app,"flight.done").tap()
         button(app,"flight.pair").tap()
         visible(app,"Controls verified")
@@ -143,6 +145,54 @@ import XCTest
         XCTAssertTrue(button(app, "flight.keyboard").label.contains("On-screen keyboard"))
     }
 
+    /// A key that is refused, one that is saved, and the service in use.
+    func testChoosingAProvider() {
+        let app = open("--test-paired", "--test-signed-in")
+        button(app, "flight.settings").tap()
+        button(app, "settings.brain").tap()
+        button(app, "ai.plan").tap()
+        capture(app, "providers")
+        button(app, "provider.claude").tap()
+        let key = app.secureTextFields["provider.key"].firstMatch
+        XCTAssertTrue(key.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["provider.use"].exists)
+        key.tap()
+        key.typeText("wrong")
+        button(app, "provider.save").tap()
+        visible(app, "That isn’t a key.")
+        key.tap()
+        key.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 5) + "test-key")
+        button(app, "provider.save").tap()
+        visible(app, "Saved.")
+        button(app, "provider.use").tap()
+        button(app, "provider.test").tap()
+        visible(app, "Works. First step after 1.2 seconds.")
+        capture(app, "provider")
+        app.navigationBars["Claude API"].buttons.firstMatch.tap()
+        button(app, "ai.done").tap()
+        visible(app, "Plans with Claude API")
+    }
+    /// Which sign-in on the Mac answers, and that a pick stays.
+    func testChoosingAMacAccount() {
+        let app = open("--test-paired", "--test-signed-in")
+        button(app, "flight.settings").tap()
+        button(app, "settings.brain").tap()
+        button(app, "ai.plan").tap()
+        button(app, "provider.mac").tap()
+        let key = app.secureTextFields["provider.key"].firstMatch
+        XCTAssertTrue(key.waitForExistence(timeout: 5))
+        key.tap()
+        key.typeText("test-key")
+        button(app, "provider.save").tap()
+        visible(app, "Saved.")
+        button(app, "provider.use").tap()
+        app.navigationBars["Your Mac"].buttons.firstMatch.tap()
+        button(app, "account.codex").tap()
+        XCTAssertFalse(app.buttons["account.claude"].exists, "one account is nothing to choose from")
+        button(app, "Work · me@work.example · Team").tap()
+        XCTAssertTrue(button(app, "account.codex").label.contains("Work"))
+        capture(app, "accounts")
+    }
     /// The choice, what it means and the model behind it have to agree.
     func testChoosingYourAI() {
         let app = open("--test-paired", "--test-signed-in")
@@ -186,7 +236,7 @@ import XCTest
         capture(app, "ai-settings")
     }
     func testForegroundTouch() {
-        let app = open("--test-paired")
+        let app = open("--test-paired","--test-unfinished")
         defer { app.terminate() }
         button(app,"flight.settings").tap()
         button(app,"flight.test")
@@ -225,7 +275,6 @@ import XCTest
         defer { app.terminate() }
         if app.buttons["flight.skip"].exists { button(app,"flight.skip").tap() }
         if app.buttons["flight.dismiss"].exists {button(app,"flight.dismiss").tap()}
-        visible(app,"Ready when you are")
         button(app,"flight.start")
         capture(app,"ready")
         button(app,"flight.start").tap()

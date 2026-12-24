@@ -1,16 +1,68 @@
 import CryptoKit
 import Foundation
 
-/// The voice's files, pinned to one published version and checked one by one.
+/// The voices' files, pinned to one published version and checked one by one.
 /// Generated from the files FluidAudio 0.18.8 loads.
 public enum VoiceFiles {
     struct Item { let path: String; let size: Int; let sha256: String }
     public enum Problem: Error { case download, damaged }
     private static let sources = [
+        "phonon-31m-en": "https://huggingface.co/FluidInference/pocket-tts-coreml/resolve/c2e998e269e4d4b51f74061faddb8450cd8f9a9a/phonon/phonon-31m-en/",
         "paradee-8m-coreml": "https://huggingface.co/FluidInference/paradee-8m-coreml/resolve/a1e13250e9ef86f8dbd0c411d8e4c7b49e452651/",
         "kokoro": "https://huggingface.co/FluidInference/kokoro-82m-coreml/resolve/2a6fab11d9a58509115c37b56a82a1b3357893b9/",
     ]
-    static let items = [
+    /// English on its own. The others share a smaller voice that few need.
+    public enum Pack: Sendable { case english, others }
+    static func items(_ pack: Pack) -> [Item] { pack == .english ? phonon : paradee }
+    static let phonon = [
+        Item(path: "phonon-31m-en/arch.json", size: 811,
+             sha256: "15f402005db3f2cf2274cfa6173c3661ee906111b2a7722d967af30e188e32d8"),
+        Item(path: "phonon-31m-en/constants_bin/bos_emb.bin", size: 128,
+             sha256: "1010476e005ac8b08a2fb3d73d853327148d818ec09e4df99611840233081fac"),
+        Item(path: "phonon-31m-en/constants_bin/input_bias.bin", size: 2048,
+             sha256: "413a43837805c4c2aecb37743799c7773b21a7decd9edd5d3c065600846a3871"),
+        Item(path: "phonon-31m-en/constants_bin/speaker_proj_weight.bin", size: 1048576,
+             sha256: "0f5d6b5433ce622fcb9b93885c5cab82ba1537ef6cea60de56a811f2b6f1c79c"),
+        Item(path: "phonon-31m-en/constants_bin/text_embed_table.bin", size: 8194048,
+             sha256: "4a41cf481b98ddad78ec6f50dda7eca2a5033ea75cd1fa54d7381231d65818e7"),
+        Item(path: "phonon-31m-en/constants_bin/tokenizer.model", size: 65045,
+             sha256: "82e4572006d64d483317074c22c368e87779640b6f3a9dcd07b7caae32b030ce"),
+        Item(path: "phonon-31m-en/mimi_decoder.mlmodelc/analytics/coremldata.bin", size: 243,
+             sha256: "12f9e3aea28056a789b9a35c7ffcb6eeb53a607d8358998c1d25a41fdc49ee17"),
+        Item(path: "phonon-31m-en/mimi_decoder.mlmodelc/coremldata.bin", size: 1852,
+             sha256: "89525846d461c4dbc7a593c9719bfee18a7284b8d11f464d8860f37199dc875a"),
+        Item(path: "phonon-31m-en/mimi_decoder.mlmodelc/model.mil", size: 95070,
+             sha256: "f6ca7ee07fe0cacb6fea7558a1f5c8b10ed80e8e94f965585946326f731db830"),
+        Item(path: "phonon-31m-en/mimi_decoder.mlmodelc/weights/weight.bin", size: 44897216,
+             sha256: "fc998dd13becc51a05e74b2f7efd4bc0f05defafdc6baefe0a424ee6f7427e5a"),
+        Item(path: "phonon-31m-en/pocket_state.json", size: 2918,
+             sha256: "9675b15fd9d221ea935df8f9ed60698735e14a5855693c65de2a125efab3b62c"),
+        Item(path: "phonon-31m-en/pocket_state.mlmodelc/analytics/coremldata.bin", size: 243,
+             sha256: "931c1ec027815fbcfd55c4757a3d21c3c46ad12586a366ec24b16ed64e8439ef"),
+        Item(path: "phonon-31m-en/pocket_state.mlmodelc/coremldata.bin", size: 4771,
+             sha256: "10091f1e21e7be6ad7be9f7509697b8ff075cdce3806f2eef3f582f5d45556c2"),
+        Item(path: "phonon-31m-en/pocket_state.mlmodelc/model.mil", size: 744313,
+             sha256: "70df3c50476ba5c9526bfc3e5a9f8a2d2912652bb8d4a41f91904f45a1d23070"),
+        Item(path: "phonon-31m-en/pocket_state.mlmodelc/weights/weight.bin", size: 79068864,
+             sha256: "cbe7fe8d1843021a9ad2995fda682ef85f949290ef65a58b8976b2c2e2a64502"),
+        Item(path: "phonon-31m-en/voices/en_gb_Hugh.safetensors", size: 256208,
+             sha256: "7ce9388b0e5122009280be57d0ce0a46151e92e1a1ec927f88e386b9e6d402a0"),
+        Item(path: "phonon-31m-en/voices/en_gb_Imogen.safetensors", size: 256208,
+             sha256: "b464982a70d2991318db971173e2f5c3fffb7d2bd11730be256eb3b434d88e2c"),
+        Item(path: "phonon-31m-en/voices/en_gb_Maeve.safetensors", size: 256208,
+             sha256: "be1231af76129234ff1aa8b7d03531e2c1410d6599eb085c0e9bc7335bd79eb4"),
+        Item(path: "phonon-31m-en/voices/en_us_Easton.safetensors", size: 256208,
+             sha256: "3fb875c9b120b314d7dac804812aeaf50f5d0c6e3a8be798951b792483078cd1"),
+        Item(path: "phonon-31m-en/voices/en_us_Harper.safetensors", size: 256208,
+             sha256: "44bbecc069b7c1872ba548ceddde8064ff674feed9989313191449fce72d2a08"),
+        Item(path: "phonon-31m-en/voices/en_us_Juniper.safetensors", size: 256208,
+             sha256: "c79e69a6f8228c6e31dd5ae9e573a79ab23abfc0d9140f62e57e123f10a41822"),
+        Item(path: "phonon-31m-en/voices/en_us_Miles.safetensors", size: 256208,
+             sha256: "eb0e61e9354e1fa7c1647530ff0c5ce4ea6f96fa65729594e443765208fe761e"),
+        Item(path: "phonon-31m-en/voices/en_us_Zoey.safetensors", size: 256208,
+             sha256: "d867f9f751360f32540c0cfb32055f95b607e51f1b023b429edd739de2ad04ef"),
+    ]
+    static let paradee = [
         Item(path: "kokoro/G2PDecoder.mlmodelc/analytics/coremldata.bin", size: 243,
              sha256: "dbf1767747fdc188222d467a45b04608b396c76c71db3abb18a5fb3680ef9827"),
         Item(path: "kokoro/G2PDecoder.mlmodelc/coremldata.bin", size: 545,
@@ -70,17 +122,17 @@ public enum VoiceFiles {
         Item(path: "paradee-8m-coreml/v1.3/int8/vocab.json", size: 1260,
              sha256: "3534d2a750475ae3df95830c11c00ffb4697622bf30622442aad0d603a456b68"),
     ]
-    public static let bytes = items.reduce(0) { $0 + $1.size }
+    public static func bytes(_ pack: Pack) -> Int { items(pack).reduce(0) { $0 + $1.size } }
 
     /// Every file is there in full. Their contents were checked on arrival.
-    public static func complete(in folder: URL) -> Bool {
-        items.allSatisfy { item in
+    public static func complete(_ pack: Pack, in folder: URL) -> Bool {
+        items(pack).allSatisfy { item in
             (try? FileManager.default.attributesOfItem(atPath: folder.appending(path: item.path).path)[.size] as? Int) == item.size
         }
     }
 
     /// Picks up where an earlier try stopped.
-    public static func download(to folder: URL, progress: @escaping @Sendable (Double) -> Void) async throws {
+    public static func download(_ pack: Pack, to folder: URL, progress: @escaping @Sendable (Double) -> Void) async throws {
         let files = FileManager.default
         try files.createDirectory(at: folder, withIntermediateDirectories: true)
         var place = folder, values = URLResourceValues()
@@ -88,9 +140,10 @@ public enum VoiceFiles {
         try? place.setResourceValues(values)
         let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = true
-        config.timeoutIntervalForResource = 300
+        config.timeoutIntervalForResource = 900
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
+        let items = items(pack), bytes = bytes(pack)
         var done = 0
         for item in items {
             let target = folder.appending(path: item.path)

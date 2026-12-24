@@ -17,10 +17,49 @@ import Foundation
         var renewed:(RecoveryTunnel,FlightDriver)->Void={_,_ in}
         var look:()async->FlightPort.Hints={await FlightPort.look()}
     }
+    private final class HintBox: @unchecked Sendable {
+        private let lock=NSLock()
+        private var resolved:FlightPort.Hints?
+        private var waiters=[(FlightPort.Hints?)->Void]()
+        func finish(_ value:FlightPort.Hints) {
+            let pending=lock.withLock { ()->[(FlightPort.Hints?)->Void] in
+                guard resolved == nil else {return []}
+                resolved=value
+                let list=waiters;waiters.removeAll()
+                return list
+            }
+            for resume in pending {resume(value)}
+        }
+        func wait(ms:Int) async -> FlightPort.Hints? {
+            if let existing=lock.withLock({resolved}) {return existing}
+            return await withCheckedContinuation { (continuation: CheckedContinuation<FlightPort.Hints?, Never>) in
+                var done=false
+                let resume:(FlightPort.Hints?)->Void = { [lock] value in
+                    let first=lock.withLock { ()->Bool in
+                        guard !done else {return false}
+                        done=true
+                        return true
+                    }
+                    if first {continuation.resume(returning:value)}
+                }
+                let immediate=lock.withLock { ()->FlightPort.Hints? in
+                    if let existing=resolved {return existing}
+                    waiters.append(resume)
+                    return nil
+                }
+                if let immediate {resume(immediate);return}
+                DispatchQueue.global(qos:.userInitiated).asyncAfter(deadline:.now() + .milliseconds(ms)) {
+                    resume(nil)
+                }
+            }
+        }
+    }
+
     private(set) var route:RecoveryTunnel
     private(set) var driver:FlightDriver
     private let path:FlightPath
     private let host:Host
+    private let hintBox=HintBox()
     private let looking:Task<FlightPort.Hints,Never>
     private(set) var finding=FlightFinding()
     private var hints=FlightPort.Hints()
@@ -30,7 +69,12 @@ import Foundation
     /// The lookup runs while the route starts, so it rarely adds any time.
     init(route:RecoveryTunnel,driver:FlightDriver,path:FlightPath,host:Host) {
         self.route=route;self.driver=driver;self.path=path;self.host=host
-        looking=Task {await host.look()}
+        let box=hintBox
+        looking=Task {
+            let result=await host.look()
+            box.finish(result)
+            return result
+        }
     }
 
     /// A new link for the same attempt, after services were installed.
@@ -39,18 +83,46 @@ import Foundation
     }
 
     func open(_ pairing:Data,allowRecovery:Bool=true) async throws {
-        hints=await looking.value
         try host.check()
-        finding.localNetworkDenied=hints.denied
         finding.developerMode=DeveloperMode.enabled()
-        path.fact("Route",route.shared ? "your VPN":"Mobile Dive Local")
+        path.fact("Route",route.shared ? "your VPN":"Kestrel Local")
         if route.displaced {path.fact("Other VPN","was connected")}
         path.fact("Developer Mode",finding.developerMode.map{$0 ? "on":"off"} ?? "not reported")
-        path.fact("Pairing service",hints.denied ? "Local Network is off" :
-            hints.adverts.contains(where:\.local) ? "advertised":"not advertised")
-        guard finding.developerMode != false else {throw fault()}
 
-        var attempt=try await doors(pairing)
+        let remembered=FlightPort.remembered()
+        var attempt:FlightAttempt
+        if let remembered {
+            // We already know the valid port from this boot. Take Bonjour hints
+            // if they arrived while the route started, otherwise knock directly
+            // instead of stalling on a full Bonjour timeout.
+            if let ready=await pollHints(waitMs:50) {
+                try recordHints(ready)
+                guard finding.developerMode != false else {throw fault()}
+                attempt=try await doors(pairing)
+            } else {
+                guard finding.developerMode != false else {
+                    if let ready=await pollHints(waitMs:10) {try recordHints(ready)}
+                    throw fault()
+                }
+                attempt=try await knock(remembered,pairing)
+                if attempt.opening == .ready {
+                    looking.cancel()
+                    path.fact("Pairing service","remembered")
+                } else if attempt.opening.wrongDoor {
+                    let ready=await looking.value
+                    try recordHints(ready)
+                    attempt=try await doors(pairing,skipping:remembered)
+                } else {
+                    let ready=await pollHints(waitMs:50) ?? FlightPort.Hints()
+                    try recordHints(ready)
+                }
+            }
+        } else {
+            let ready=await looking.value
+            try recordHints(ready)
+            guard finding.developerMode != false else {throw fault()}
+            attempt=try await doors(pairing)
+        }
         // A Control Center launch may use the existing route and known ports.
         // Network changes, port searches and tunnel restarts require the app.
         if !allowRecovery && attempt.opening != .ready {
@@ -82,6 +154,17 @@ import Foundation
         path.fact("Port",attempt.port==FlightPort.usual ? "usual":"moved")
     }
 
+    private func recordHints(_ ready:FlightPort.Hints) throws {
+        try host.check()
+        hints=ready
+        finding.localNetworkDenied=hints.denied
+        path.fact("Pairing service",hints.denied ? "Local Network is off" :
+            hints.adverts.contains(where:\.local) ? "advertised":"not advertised")
+    }
+    private func pollHints(waitMs:Int) async -> FlightPort.Hints? {
+        await hintBox.wait(ms:waitMs)
+    }
+
     private func fault()->FlightFault {
         .opening(finding).traced(finding.last.line+(finding.searched ? " · searched":""))
     }
@@ -103,9 +186,9 @@ import Foundation
         if !(finding.last.opening == .silent && [.refused,.timeout,.unreachable].contains(result.opening)) {finding.last=result}
         return result
     }
-    private func doors(_ pairing:Data) async throws -> FlightAttempt {
+    private func doors(_ pairing:Data,skipping skipped:UInt16?=nil) async throws -> FlightAttempt {
         var last=finding.last
-        for port in FlightPort.order(hints,remembered:FlightPort.remembered()) where !occupied.contains(port) {
+        for port in FlightPort.order(hints,remembered:FlightPort.remembered()) where port != skipped && !occupied.contains(port) {
             last=try await knock(port,pairing)
             if !last.opening.wrongDoor {return last}
         }

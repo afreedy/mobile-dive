@@ -1,0 +1,250 @@
+// Claude Code as its owner installed and signed in to it. No tools, no settings,
+// no saved sessions: it only gets to write a plan.
+import { execFile, spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { tmpdir } from 'node:os';
+import { claudeEnv } from './accounts.mjs';
+
+const POOL = 2, MAX_SESSIONS = 2, SESSION_TTL = 5 * 60_000;
+
+/** Keeps warm processes ready and reuses a live streaming process across turns of one call. */
+export class Claude {
+  spares = []; sessions = new Map(); closed = false;
+  /** `config` is the folder of another account. Without it, the usual one. */
+  constructor({ command = process.env.CLAUDE_BIN || 'claude', config } = {}) { this.command = command; this.config = config; }
+
+  start(rules, model, effort) {
+    const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+      '--model', model, '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--no-session-persistence', '--system-prompt', rules];
+    if (effort) args.push('--effort', effort);
+    const child = spawn(this.command, args, { cwd: tmpdir(), env: claudeEnv(this.config), stdio: ['pipe', 'pipe', 'ignore'] });
+    const proc = {
+      child,
+      for: JSON.stringify([rules, model, effort ?? null]),
+      alive: true,
+      turn: null,
+      draining: null,
+      resolveDrain: null,
+      kill() { this.alive = false; this.child.kill(); },
+    };
+    const gone = () => {
+      proc.alive = false;
+      proc.turn?.onExit();
+      if (proc.resolveDrain) { proc.resolveDrain(false); proc.resolveDrain = null; proc.draining = null; }
+    };
+    child.on('error', gone);
+    child.on('exit', gone);
+    child.stdin.on('error', () => {});
+    createInterface({ input: child.stdout }).on('line', line => {
+      let event;
+      try { event = JSON.parse(line); } catch { return; }
+      if (event.type === 'stream_event') {
+        const inner = event.event;
+        if (inner?.type === 'content_block_delta' && inner.delta?.type === 'text_delta') proc.turn?.onText(inner.delta.text);
+        if (inner?.type === 'message_stop') proc.turn?.onStop();
+      } else if (event.type === 'result') {
+        const error = event.is_error || event.subtype !== 'success' ? new Error(reason(event.result ?? event.subtype)) : null;
+        if (proc.turn) proc.turn.onResult(error);
+        else if (proc.resolveDrain) { proc.resolveDrain(!error); proc.resolveDrain = null; proc.draining = null; }
+      }
+    });
+    return proc;
+  }
+  /** Pre-warm two processes for the active rules, model and effort. */
+  warm({ rules, model, effort } = {}) {
+    if (this.closed || !rules || !model) return;
+    const wanted = JSON.stringify([rules, model, effort ?? null]);
+    this.spares = this.spares.filter(p => {
+      if (p.alive && p.for === wanted) return true;
+      p.kill();
+      return false;
+    });
+    while (this.spares.length < POOL) this.spares.push(this.start(rules, model, effort));
+  }
+  takeSpare(rules, model, effort) {
+    const wanted = JSON.stringify([rules, model, effort ?? null]);
+    let chosen = null;
+    const kept = [];
+    for (const p of this.spares) {
+      if (!p.alive || p.for !== wanted) { p.kill(); continue; }
+      if (!chosen) chosen = p; else kept.push(p);
+    }
+    this.spares = kept;
+    chosen ??= this.start(rules, model, effort);
+    if (!this.closed) while (this.spares.length < POOL) this.spares.push(this.start(rules, model, effort));
+    return chosen;
+  }
+  pruneSessions() {
+    const now = Date.now();
+    for (const [id, entry] of this.sessions) {
+      if (!entry.proc.alive || now - entry.at > SESSION_TTL) { entry.proc.kill(); this.sessions.delete(id); }
+    }
+    while (this.sessions.size > MAX_SESSIONS) {
+      const oldest = this.sessions.keys().next().value;
+      this.sessions.get(oldest)?.proc.kill();
+      this.sessions.delete(oldest);
+    }
+  }
+  /** Names that always mean the newest one. */
+  async choices() {
+    await new Promise((yes, no) => execFile(this.command, ['--version'], error => error ? no(error) : yes()));
+    const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
+    return [['sonnet', 'Sonnet'], ['haiku', 'Haiku'], ['opus', 'Opus'], ['fable', 'Fable']].map(([id, name]) => ({ id, name, efforts }));
+  }
+  async *runTurn(proc, parts, signal, keepOpen) {
+    if (!proc.alive) throw new Error('service');
+    const queue = [];
+    let wake = () => {}, over = false, failure = null, any = false, gotResult = false, resultError = null, full = '';
+    const finish = error => { if (over) return; over = true; failure = error; wake(); };
+    proc.turn = {
+      onText: text => { any = true; full += text; queue.push(text); wake(); },
+      onStop: () => { if (any) finish(null); },
+      onResult: error => { gotResult = true; if (error) resultError = error; finish(error); },
+      onExit: () => finish(!any && !signal.aborted ? new Error('service') : null),
+    };
+    const stop = () => { proc.kill(); finish(null); };
+    signal.addEventListener('abort', stop, { once: true });
+    try {
+      const payload = JSON.stringify({ type: 'user', message: { role: 'user', content: parts } }) + '\n';
+      if (keepOpen) proc.child.stdin.write(payload); else proc.child.stdin.end(payload);
+      while (true) {
+        while (queue.length) yield queue.shift();
+        if (over) { if (failure) throw failure; break; }
+        await new Promise(go => { wake = go; });
+      }
+      if (!any && !signal.aborted) throw new Error('service');
+      if (keepOpen && proc.alive && !signal.aborted && !gotResult) {
+        proc.draining = new Promise(go => { proc.resolveDrain = go; });
+      }
+      return { full, reusable: Boolean(keepOpen && proc.alive && !signal.aborted && !failure && !resultError && full.length > 0) };
+    } finally {
+      signal.removeEventListener('abort', stop);
+      proc.turn = null;
+    }
+  }
+  async *plan({ rules, messages, model, effort, session }, signal) {
+    if (signal.aborted) return;
+    const wanted = JSON.stringify([rules, model, effort ?? null]);
+    this.pruneSessions();
+
+    const prev = session ? this.sessions.get(session) : null;
+    if (prev) this.sessions.delete(session);
+    if (prev) {
+      let usable = prev.proc.alive && prev.for === wanted && isContinuation(prev.messages, prev.reply, messages);
+      if (usable && prev.proc.draining) {
+        usable = await waitDrain(prev.proc.draining, signal);
+      }
+      if (usable && prev.proc.alive && !signal.aborted) {
+        let yielded = false;
+        try {
+          const gen = this.runTurn(prev.proc, deltaContent(messages.at(-1)), signal, true);
+          let step;
+          while (!(step = await gen.next()).done) { yielded = true; yield step.value; }
+          const { full, reusable } = step.value;
+          if (reusable && !this.closed) {
+            this.sessions.set(session, { proc: prev.proc, for: wanted, messages: stripImages(messages), reply: full, at: Date.now() });
+            this.pruneSessions();
+          } else prev.proc.kill();
+          this.warm({ rules, model, effort });
+          return;
+        } catch (error) {
+          prev.proc.kill();
+          if (yielded || signal.aborted) throw error;
+          // Reused process exited before emitting any token: transparently fall back to a warm spare.
+        }
+      } else {
+        prev.proc.kill();
+      }
+    }
+
+    const proc = this.takeSpare(rules, model, effort);
+    const keepOpen = Boolean(session);
+    let kept = false;
+    try {
+      const gen = this.runTurn(proc, content(messages), signal, keepOpen);
+      let step;
+      while (!(step = await gen.next()).done) yield step.value;
+      const { full, reusable } = step.value;
+      if (reusable && session && !this.closed) {
+        this.sessions.set(session, { proc, for: wanted, messages: stripImages(messages), reply: full, at: Date.now() });
+        this.pruneSessions();
+        kept = true;
+      }
+    } finally {
+      if (!kept) proc.kill();
+    }
+  }
+  close() {
+    this.closed = true;
+    for (const p of this.spares) p.kill();
+    this.spares = [];
+    for (const entry of this.sessions.values()) entry.proc.kill();
+    this.sessions.clear();
+  }
+}
+
+function waitDrain(draining, signal) {
+  return new Promise(resolve => {
+    if (signal.aborted) return resolve(false);
+    let done = false;
+    const finish = ok => { if (done) return; done = true; clearTimeout(timer); signal.removeEventListener('abort', onAbort); resolve(ok); };
+    const onAbort = () => finish(false);
+    const timer = setTimeout(() => finish(false), 2_000);
+    timer.unref?.();
+    signal.addEventListener('abort', onAbort, { once: true });
+    draining.then(ok => finish(Boolean(ok)), () => finish(false));
+  });
+}
+
+/** Single-message payload when continuing an existing live session. */
+export function deltaContent(last) {
+  const parts = [];
+  if (last.image) parts.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: last.image } });
+  parts.push({ type: 'text', text: last.text });
+  return parts;
+}
+/** The command line takes one message, so what came before is told in it. */
+export function content(messages) {
+  const last = messages.at(-1), before = messages.slice(0, -1);
+  const parts = [];
+  if (last.image) parts.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: last.image } });
+  parts.push({ type: 'text', text: flat(before) + last.text });
+  return parts;
+}
+export function flat(before) {
+  if (!before.length) return '';
+  return 'EARLIER IN THIS CALL\n' + before.map(m => (m.owner ? '' : 'Your plan:\n') + m.text).join('\n\n') + '\n\nNOW\n';
+}
+export function stripImages(messages) {
+  return messages.map(({ owner, text }) => ({ owner: !!owner, text: String(text ?? '') }));
+}
+function normUser(text) {
+  return String(text ?? '').replace(/\r\n/g, '\n').replace(/\nThe screen now:\s*$/, '').trim();
+}
+function normAssistant(text) {
+  return String(text ?? '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map(l => l.trim())
+    .filter(l => l && !l.startsWith('```'))
+    .join('\n');
+}
+/** True iff `next` extends `prev` + `prevReply` by exactly one new owner turn. */
+export function isContinuation(prev, prevReply, next) {
+  if (!Array.isArray(prev) || !Array.isArray(next) || next.length !== prev.length + 2) return false;
+  if (!next.at(-1)?.owner || next.at(-2)?.owner) return false;
+  for (let i = 0; i < prev.length; i++) {
+    if (Boolean(next[i].owner) !== Boolean(prev[i].owner)) return false;
+    if (normUser(next[i].text) !== normUser(prev[i].text)) return false;
+  }
+  const expected = normAssistant(prevReply), got = normAssistant(next[prev.length].text);
+  return Boolean(expected) && got === expected;
+}
+export function reason(words) {
+  const text = String(words).toLowerCase();
+  if (/limit|quota|credit/.test(text)) return 'allowance';
+  if (/log ?in|auth|api key|sign/.test(text)) return 'key';
+  if (/overload|busy|529|503/.test(text)) return 'busy';
+  if (/model/.test(text)) return 'model';
+  return 'service';
+}

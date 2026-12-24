@@ -106,6 +106,21 @@ struct SessionVault {
         try await exchange(grant,verifier:session.verifier,redirect:BrowserLogin.redirect)
     }
 
+    /// The owner's ChatGPT plan, through OpenAI's sign-in for open source apps.
+    func planLogin() async throws {
+        guard !busy else { return }
+        busy = true
+        defer { busy = false; browserURL = nil }
+        let session = try BrowserLogin(.chatGPTPlan), host = try ChatGPTPlanDesk.host(), nonce = UUID().uuidString
+        let before = await ChatGPTPlanDesk.shared.plan
+        _ = try await session.wait { [weak self] in
+            self?.browserURL = ChatGPTPlan.address(callback:session.callback,state:session.state,nonce:nonce,verifier:session.verifier,host:host,returning:before)
+        }
+        browserURL = nil
+        let grant = try ChatGPTPlan.code(session.fields,state:session.state)
+        try await ChatGPTPlanDesk.shared.finish(code:grant.code,client:grant.client,verifier:session.verifier,callback:session.callback,nonce:nonce)
+    }
+
     /// The owner's own OpenRouter account, for calls with Claude.
     func routerLogin() async throws {
         guard !busy else { return }

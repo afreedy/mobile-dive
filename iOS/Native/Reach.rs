@@ -184,7 +184,9 @@ impl Walk {
 }
 
 async fn dial(ip: Ipv4Addr, port: u16) -> Result<TcpStream, i32> {
-    TcpStream::connect((ip, port)).await.map_err(|e| socket_cause(&e))
+    let stream = TcpStream::connect((ip, port)).await.map_err(|e| socket_cause(&e))?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }
 
 async fn open(ip: Ipv4Addr, port: u16, file: &[u8], flag: Flag, limits: Limits) -> Result<Link, FlightReach> {
@@ -323,7 +325,10 @@ enum Answer {
 }
 async fn knock(ip: Ipv4Addr, port: u16, patience: (Duration, Duration)) -> (u16, Answer) {
     let stream = match tokio::time::timeout(patience.0, TcpStream::connect((ip, port))).await {
-        Ok(Ok(stream)) => stream,
+        Ok(Ok(stream)) => {
+            let _ = stream.set_nodelay(true);
+            stream
+        }
         Ok(Err(e)) => {
             return (port, match socket_cause(&e) {
                 cause::SOCKETS | cause::UNREACHABLE => Answer::Starved,
