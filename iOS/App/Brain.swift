@@ -8,8 +8,9 @@ enum Brain: String, CaseIterable, Sendable {
     /// time, both paid from the owner's OpenRouter account.
     case plan, skydive, mix
     private static let slot = "brain"
+    /// The app only offers the planner now. A phone that had picked another before goes to it.
     static var chosen: Self {
-        get { UserDefaults.standard.string(forKey: slot).flatMap(Self.init) ?? .plan }
+        get { .plan }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: slot) }
     }
     var routed: Bool { self == .mix }

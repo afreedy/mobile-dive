@@ -15,7 +15,7 @@
 
 ## This fork
 
-A fork of [PallavAg/mobile-dive](https://github.com/PallavAg/mobile-dive) that runs on **any AI you already pay for**: your ChatGPT plan, Claude Code or Codex on your Mac, an API key, or a server at home. Speech stays on the iPhone, and the model writes whole plans instead of one tap at a time. [How it works](Docs/Planner.md). It isn't on TestFlight. The steps and links below describe the original, which is still included under Settings → Your AI → Skydive.
+A fork of [PallavAg/mobile-dive](https://github.com/PallavAg/mobile-dive) that runs on **any AI you already pay for**: your ChatGPT plan, Claude Code or Codex on your Mac, an API key, or a server at home. Speech stays on the iPhone, and the model writes whole plans instead of one tap at a time. [How it works](Docs/Planner.md). It isn't on TestFlight. The steps and links below describe the original. This fork hides Skydive and the OpenRouter mix, so connect your AI under Settings → Your AI instead.
 
 ## First call
 

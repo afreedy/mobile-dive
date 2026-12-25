@@ -16,7 +16,7 @@ struct HelpPage: View {
                 HelpTopic(title: "Action button", words: "\(ActionButton.steps)")
                 HelpTopic(title: "Control Center", words: "\(ControlButton.steps)")
                 HelpTopic(title: "What your AI receives",
-                    words: "Pictures of your entire screen during a call, including notifications, and your words. With Skydive or OpenRouter your voice is sent too. It can also control this iPhone until the call ends. Keep sensitive information offscreen.")
+                    words: "Pictures of your entire screen during a call, including notifications, and your words. Your voice stays on this iPhone. It can also control this iPhone until the call ends. Keep sensitive information offscreen.")
                 HelpTopic(title: "Pairing",
                     words: "On trusted Wi-Fi, tap Pair this iPhone and allow Local Network. In Settings → Privacy & Security → Developer Mode, select Kestrel. If Developer Mode isn’t listed, wait 10 seconds while Kestrel is pairing and reopen Settings. If you need to turn it on, restart, confirm after unlocking and pair again.")
                 HelpTopic(title: "The one-time download",

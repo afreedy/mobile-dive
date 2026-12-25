@@ -99,7 +99,7 @@ import XCTest
         XCTAssertFalse(app.buttons["flight.fault.details"].exists)
     }
     func testGuestPairingAndAccountEntry() {
-        let app = open()
+        let app = open("--test-first-provider")
         defer { app.terminate() }
         visible(app,"Your iPhone, by voice")
         XCTAssertFalse(app.buttons["flight.start"].exists)
@@ -114,15 +114,14 @@ import XCTest
         button(app,"flight.pair").tap()
         visible(app,"Controls verified")
         button(app,"flight.connect")
-        visible(app,"Connect ChatGPT to use Skydive.")
-        visible(app,"Independent app. Sign-in may say Codex.")
+        visible(app,"Connect an AI you already pay for.")
+        visible(app,"Independent app.")
         XCTAssertFalse(app.buttons["test.closeLogin"].exists)
         capture(app,"connect")
-        // The other account explains itself before anything opens.
+        // Every other service is one tap away.
         button(app,"flight.connect.other").tap()
-        button(app,"router.connect")
-        capture(app,"openrouter")
-        button(app,"router.done").tap()
+        button(app,"provider.mac")
+        button(app,"providers.done").tap()
         button(app,"flight.connect").tap()
         button(app,"test.closeLogin").tap()
         button(app,"flight.connect")
@@ -150,7 +149,6 @@ import XCTest
         let app = open("--test-paired", "--test-signed-in")
         button(app, "flight.settings").tap()
         button(app, "settings.brain").tap()
-        button(app, "ai.plan").tap()
         capture(app, "providers")
         button(app, "provider.claude").tap()
         let key = app.secureTextFields["provider.key"].firstMatch
@@ -177,7 +175,6 @@ import XCTest
         let app = open("--test-paired", "--test-signed-in")
         button(app, "flight.settings").tap()
         button(app, "settings.brain").tap()
-        button(app, "ai.plan").tap()
         button(app, "provider.mac").tap()
         let key = app.secureTextFields["provider.key"].firstMatch
         XCTAssertTrue(key.waitForExistence(timeout: 5))
@@ -193,47 +190,16 @@ import XCTest
         XCTAssertTrue(button(app, "account.codex").label.contains("Work"))
         capture(app, "accounts")
     }
-    /// The choice, what it means and the model behind it have to agree.
+    /// The planner is the only way to run the phone. The older two are not offered.
     func testChoosingYourAI() {
         let app = open("--test-paired", "--test-signed-in")
         button(app, "flight.settings").tap()
         button(app, "settings.brain").tap()
-        visible(app, "OpenAI hears you and sees your screen.")
-        capture(app, "ai-skydive")
-        button(app, "ai.mix").tap()
-        visible(app, "Balanced")
-        capture(app, "ai-mix")
-        app.sliders["ai.tradeoff"].adjust(toNormalizedSliderPosition: 0)
-        visible(app, "Fastest")
-        app.sliders["ai.tradeoff"].adjust(toNormalizedSliderPosition: 1)
-        visible(app, "Most careful")
-        app.swipeUp()
-        capture(app, "ai-mix-lower")
-        button(app, "ai.hands").tap()
-        visible(app, "Tested on an iPhone screen")
-        capture(app, "ai-models")
-        app.navigationBars["Sees and taps"].buttons.firstMatch.tap()
-        button(app, "ai.advanced").tap()
-        button(app, "ai.model.test").tap()
-        let elapsed = 1.2.formatted(.number.precision(.fractionLength(1)))
-        visible(app, "Hit the target in \(elapsed) s.")
-        capture(app, "ai-advanced")
-        // Half a sentence of JSON is left out rather than sent.
-        let json = app.descendants(matching: .any)["ai.json"].firstMatch
-        for _ in 0..<3 where !json.isHittable { app.swipeUp() }
-        json.tap()
-        json.typeText("{\"top_p\":")
-        visible(app, "Not valid JSON yet, so it’s left out.")
-        json.typeText("0.9}")
-        XCTAssertTrue(app.staticTexts["Not valid JSON yet, so it’s left out."].waitForNonExistence(timeout: 4))
-        app.swipeDown()
-        app.swipeUp()
-        capture(app, "ai-advanced-lower")
-        app.navigationBars["Advanced"].buttons.firstMatch.tap()
-        visible(app, "1 changed")
+        button(app, "provider.mac")
+        for id in ["ai.plan", "ai.skydive", "ai.mix"] { XCTAssertFalse(app.buttons[id].exists) }
+        XCTAssertFalse(app.staticTexts["Skydive"].exists || app.staticTexts["Your own mix"].exists)
+        capture(app, "ai")
         button(app, "ai.done").tap()
-        visible(app, "Your own mix with Claude Opus 5.6")
-        capture(app, "ai-settings")
     }
     func testForegroundTouch() {
         let app = open("--test-paired","--test-unfinished")

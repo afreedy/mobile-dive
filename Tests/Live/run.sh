@@ -21,19 +21,23 @@ cat > "$d/Host/App.swift" <<'S'
 import SwiftUI
 @main struct Host: App { var body: some Scene { WindowGroup { Color.white } } }
 S
-port=$((20000 + RANDOM % 20000))
+port=${PORT:-$((20000 + RANDOM % 20000))}
 key=$(node -e 'console.log(crypto.randomBytes(32).toString("base64url"))')
+link="mobiledive://mac?h=127.0.0.1&p=$port&k=$key"
+# AWAY=name:port asks over the internet route only: the local address leads nowhere.
+# PORT says where that route hands on to on this Mac.
+[[ -z "${AWAY:-}" ]] || link="mobiledive://mac?h=192.0.2.1&p=9&k=$key&a=$AWAY"
 cat > "$d/bridge.mjs" <<S
 import { serve } from '$PWD/Bridge/mac.mjs'; import { Claude } from '$PWD/Bridge/claude.mjs'; import { Codex } from '$PWD/Bridge/codex.mjs';
 const engines = { claude: new Claude(), codex: new Codex() };
-serve(Buffer.from('$key', 'base64url'), engines, { log: l => console.log(l) }).listen($port, '127.0.0.1');
+serve(Buffer.from('$key', 'base64url'), engines, { log: l => console.log(l), outside: ${AWAY:+!}false }).listen($port, '127.0.0.1');
 process.on('SIGTERM', () => { Object.values(engines).forEach(e => e.close()); process.exit(0); });
 S
 node "$d/bridge.mjs" > "$d/bridge.log" 2>&1 & bridge=$!
 cat > "$d/Live/Vault.swift" <<S
 import Foundation
 enum ProviderVault {
-    static func data(_ name: String) -> Data? { name == "mac" ? try? JSONEncoder().encode(MacPair("mobiledive://mac?h=127.0.0.1&p=$port&k=$key")) : nil }
+    static func data(_ name: String) -> Data? { name == "mac" ? try? JSONEncoder().encode(MacPair("$link")) : nil }
     static func write(_ data: Data, _ name: String) throws {}
     static func clear(_ name: String) throws {}
     static func key(_ kind: ProviderKind) -> String? { nil }
@@ -58,6 +62,8 @@ sim=$(xcrun simctl list devices | grep "Mobile Dive live (" | grep -oE '[0-9A-F-
 [[ -n "$sim" ]] || sim=$(xcrun simctl create "Mobile Dive live" com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro "$runtime")
 xcrun simctl bootstatus "$sim" -b >/dev/null
 [[ "${BOOT_ONLY:-}" ]] && exit
+# A test authority for a stand-in relay: CA=file.pem
+[[ -z "${CA:-}" ]] || xcrun simctl keychain "$sim" add-root-cert "$CA"
 xcodebuild -scheme Live -project Live.xcodeproj -destination "platform=iOS Simulator,id=$sim" -derivedDataPath Derived CODE_SIGNING_ALLOWED=NO build-for-testing > build.log 2>&1 || { grep -E "error:" build.log | sort -u | head -20; exit 1; }
 [[ "${BUILD_ONLY:-}" ]] && exit
 only=(); for t in "$@"; do only+=("-only-testing:LiveChecks/LiveChecks/$t"); done

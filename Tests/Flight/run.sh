@@ -191,7 +191,7 @@ for p in Path('.').glob('att[0-9]'):
 print('Screenshots', sorted(f.name for f in out.glob('*.png')))
 PY
 if [[ "$result_code" != 0 ]]; then exit "$result_code"; fi
-for state in guest help connect openrouter asking question settings tap target fault report reconnect ready sharing; do
+for state in guest help connect providers asking question settings tap target fault report reconnect ready sharing; do
     test -s "screenshots/$state.png" || { echo "Missing screenshot: $state" >&2; exit 1; }
 done
 grep -E '^Test Case .* passed|TEST SUCCEEDED|Executed [[:digit:]]+ test|Invalid frame dimension' test.log >results.txt

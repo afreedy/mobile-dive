@@ -10,16 +10,36 @@ struct MacPair: Codable, Equatable, Sendable {
     var host: String
     var port: UInt16
     var key: Data
-    /// `mobiledive://mac?h=192.168.1.5&p=8765&k=…`, as the bridge prints it.
+    /// Where the Mac answers from any network, over TLS: `name` or `name:port`.
+    var away: String?
+    /// `mobiledive://mac?h=192.168.1.5&p=8765&k=…&a=…`, as the bridge prints it.
     init(_ link: String) throws {
         guard let url = URLComponents(string: link.trimmingCharacters(in: .whitespacesAndNewlines)), url.scheme == "mobiledive", url.host == "mac" else { throw GlideError.account("That isn’t a link from your Mac.") }
         func field(_ name: String) -> String? { url.queryItems?.first { $0.name == name }?.value }
         guard let host = field("h"), !host.isEmpty, let port = field("p").flatMap(UInt16.init), port > 0, let key = field("k").flatMap(Data.init(base64URL:)), key.count == 32 else { throw GlideError.account("That link is incomplete. Copy it again.") }
         (self.host, self.port, self.key) = (host, port, key)
+        if let away = field("a") {
+            guard Self.place(away) != nil else { throw GlideError.account("That link is incomplete. Copy it again.") }
+            self.away = away
+        }
     }
     /// The name the Mac announces itself by on the network. Only the two with the
     /// key can work it out, and it says nothing about the key.
     var tag: String { HMAC<SHA256>.authenticationCode(for: Data("find".utf8), using: SymmetricKey(data: key)).prefix(8).map { String(format: "%02x", $0) }.joined() }
+    static func place(_ away: String) -> (host: String, port: UInt16)? {
+        let parts = away.split(separator: ":", omittingEmptySubsequences: false)
+        guard (1...2).contains(parts.count), (1...253).contains(parts[0].count), parts[0].allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "-") }) else { return nil }
+        guard let port = parts.count == 1 ? 443 : UInt16(parts[1]), port > 0 else { return nil }
+        return (String(parts[0]), port)
+    }
+    /// The Mac names its internet address in its sealed hello, so a phone paired
+    /// before it had one learns it without a new link.
+    static func learn(_ hello: Data, for pair: Self) {
+        guard let away = (try? JSONSerialization.jsonObject(with: hello) as? [String: Any])?["away"] as? String, away != pair.away, place(away) != nil,
+              var now = saved, now.key == pair.key, now.away != away else { return }
+        now.away = away
+        if let data = try? JSONEncoder().encode(now) { try? ProviderVault.write(data, ProviderKind.mac.rawValue) }
+    }
     static var saved: Self? { ProviderVault.data(ProviderKind.mac.rawValue).flatMap { try? JSONDecoder().decode(Self.self, from: $0) } }
 }
 
@@ -214,22 +234,33 @@ enum MacLink {
         }
     }
     /// The address in the link is only right on the Wi-Fi it was made on. On any
-    /// other, the Mac is found by the name it announces.
-    enum Way: Sendable { case address, name }
+    /// other, the Mac is found by the name it announces. Away from it, by its
+    /// address on the internet.
+    enum Way: Sendable { case address, name, away }
+    /// Which to try, and after how many milliseconds. The internet always gives the
+    /// Wi-Fi a head start, so coming home doesn't keep the long way round.
+    static func order(last: Way, away: Bool) -> [(way: Way, wait: Int)] {
+        let near: [(Way, Int)] = switch last {
+        case .address: [(.address, 0), (.name, 300)]
+        case .name: [(.name, 0), (.address, 300)]
+        case .away: [(.address, 0), (.name, 0)]
+        }
+        return near + (away ? [(.away, last == .away ? 400 : 1000)] : [])
+    }
     private static let lastWay = OSAllocatedUnfairLock(initialState: Way.address)
-    /// Tries what worked last, then the other a moment later. The first where the
+    /// Tries what worked last, then the others a moment later. The first where the
     /// Mac itself says hello wins: a VPN can open a connection to nobody.
     private static func reach(_ pair: MacPair) async throws -> (MacLine, Way) {
-        let ways: [Way] = lastWay.withLock { $0 } == .address ? [.address, .name] : [.name, .address]
+        let ways = order(last: lastWay.withLock { $0 }, away: pair.away != nil)
         var denied = false
         let found = await withTaskGroup(of: Result<(MacLine, Way), Error>?.self) { group in
-            for (turn, way) in ways.enumerated() {
+            for (way, wait) in ways {
                 group.addTask {
-                    if turn > 0 { try? await Task.sleep(for: .milliseconds(300)) }
+                    if wait > 0 { try? await Task.sleep(for: .milliseconds(wait)) }
                     guard !Task.isCancelled else { return nil }
                     let line = MacLine(pair, way)
                     do {
-                        try await withTaskCancellationHandler { try await line.open(); try await line.greeted(pair.key) } onCancel: { line.close() }
+                        try await withTaskCancellationHandler { try await line.open(); MacPair.learn(try await line.greeted(pair.key), for: pair) } onCancel: { line.close() }
                         return .success((line, way))
                     } catch { line.close(); return .failure(error) }
                 }
@@ -252,6 +283,8 @@ enum MacLink {
 /// Lines over one connection.
 private final class MacLine: @unchecked Sendable {
     private let link: NWConnection
+    /// Seconds to open and to say hello. The internet gets longer than the Wi-Fi.
+    private let patience: Double
     private var rest = Data()
     private var offset = 0
     private var scan = 0
@@ -260,9 +293,15 @@ private final class MacLine: @unchecked Sendable {
     init(_ pair: MacPair, _ way: MacLink.Way) {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
-        tcp.connectionTimeout = 4
-        let place: NWEndpoint = way == .address ? .hostPort(host: .init(pair.host), port: .init(rawValue: pair.port)!) : .service(name: pair.tag, type: "_mobiledive._tcp", domain: "local.", interface: nil)
-        link = NWConnection(to: place, using: NWParameters(tls: nil, tcp: tcp))
+        patience = way == .away ? 10 : 4
+        tcp.connectionTimeout = Int(patience)
+        let place: NWEndpoint = switch way {
+        case .address: .hostPort(host: .init(pair.host), port: .init(rawValue: pair.port)!)
+        case .name: .service(name: pair.tag, type: "_mobiledive._tcp", domain: "local.", interface: nil)
+        case .away: MacPair.place(pair.away ?? "").map { .hostPort(host: .init($0.host), port: .init(rawValue: $0.port)!) } ?? .hostPort(host: .init(pair.host), port: .init(rawValue: pair.port)!)
+        }
+        // On the internet TLS as well: the relay needs the name, and checks who has it.
+        link = NWConnection(to: place, using: NWParameters(tls: way == .away ? .init() : nil, tcp: tcp))
     }
     func open() async throws {
         let once = Once()
@@ -285,7 +324,7 @@ private final class MacLine: @unchecked Sendable {
                 }
             }
             link.start(queue: .global(qos: .userInitiated))
-            DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [weak self, link] in
+            DispatchQueue.global().asyncAfter(deadline: .now() + patience + 1) { [weak self, link] in
                 once.run {
                     self?.openFlag.withLock { $0 = false }
                     link.cancel()
@@ -294,11 +333,11 @@ private final class MacLine: @unchecked Sendable {
             }
         }
     }
-    func greeted(_ key: Data) async throws {
-        let late = Task { [weak self] in try await Task.sleep(for: .seconds(4)); self?.close() }
+    func greeted(_ key: Data) async throws -> Data {
+        let late = Task { [weak self, patience] in try await Task.sleep(for: .seconds(patience)); self?.close() }
         defer { late.cancel() }
         guard let line = try await next() else { throw ProviderFault(kind: .unreachable, code: "mac") }
-        _ = try MacSeal.open(line, key: key, about: "here")
+        return try MacSeal.open(line, key: key, about: "here")
     }
     func send(_ data: Data) async throws {
         try await withCheckedThrowingContinuation { (go: CheckedContinuation<Void, Error>) in

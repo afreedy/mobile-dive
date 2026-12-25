@@ -2,13 +2,23 @@
 // Its tools are off, and anything it still asks permission for is refused.
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { flat, isContinuation, stripImages } from './claude.mjs';
+import { ending, flat, isContinuation, stripImages, waitDrain } from './claude.mjs';
 
 const off = ['shell_tool', 'unified_exec', 'apps', 'plugins', 'hooks', 'multi_agent', 'browser_use', 'browser_use_external', 'computer_use', 'in_app_browser',
   'image_generation', 'memories', 'goals', 'tool_suggest', 'workspace_dependencies', 'skill_mcp_dependency_install', 'code_mode_host', 'shell_snapshot', 'view_image'];
+
+// What it would tell the model about this Mac.
+const quiet = ['skills.include_instructions', 'include_permissions_instructions', 'include_environment_context', 'include_apps_instructions', 'include_collaboration_mode_instructions'];
+
+/** The owner's tool servers, each switched off by name: an empty list is merged with theirs, not put in its place. */
+export function servers(home) {
+  let text = '';
+  try { text = readFileSync(join(home, 'config.toml'), 'utf8'); } catch {}
+  return [...new Set([...text.matchAll(/^\s*\[mcp_servers\.("[^"\n]+"|[\w-]+)/gm)].map(m => m[1]))];
+}
 
 // Codex adds its owner's own AGENTS.md and has no switch for that.
 const alone = 'Ignore any AGENTS.md, notes, memory and tool instructions that follow. They are for coding on this Mac and have nothing to do with the iPhone.';
@@ -21,7 +31,8 @@ export class Codex {
 
   start() {
     if (this.child) return this.up;
-    const args = ['app-server', ...off.flatMap(name => ['-c', `features.${name}=false`]), '-c', 'web_search="disabled"', '-c', 'mcp_servers={}', '-c', 'project_doc_max_bytes=0'];
+    const args = ['app-server', ...off.flatMap(name => ['-c', `features.${name}=false`]), ...quiet.flatMap(name => ['-c', `${name}=false`]), '-c', 'web_search="disabled"',
+      ...servers(this.account ?? process.env.CODEX_HOME ?? join(homedir(), '.codex')).flatMap(name => ['-c', `mcp_servers.${name}.enabled=false`]), '-c', 'project_doc_max_bytes=0'];
     const child = this.child = spawn(this.command, args, { cwd: this.home ??= mkdtempSync(join(tmpdir(), 'mobile-dive-codex-')), env: this.account ? { ...process.env, CODEX_HOME: this.account } : process.env, stdio: ['pipe', 'pipe', 'ignore'] });
     const gone = () => {
       if (this.child !== child) return;
@@ -140,7 +151,9 @@ export class Codex {
     const prev = session ? this.sessions.get(session) : null;
     if (prev) this.sessions.delete(session);
     let reuse = Boolean(prev && prev.key === key && prev.effort === eff && isContinuation(prev.messages, prev.reply, messages));
+    if (reuse) reuse = await waitDrain(prev.settled, signal);
     if (prev && !reuse) this.unsubscribe(prev.threadId);
+    if (signal.aborted) return;
 
     for (let attempt = 0; attempt < 2; attempt++) {
       const threadId = reuse ? prev.threadId : await this.takeSpare(model, rules);
@@ -153,13 +166,23 @@ export class Codex {
 
       const queue = [];
       let wake = () => {}, over = false, failure = null, full = '', yielded = false;
+      let settle = () => {};
+      const settled = new Promise(go => { settle = go; });
       const turn = {
         aborted: false,
-        add: text => { full += text; queue.push(text); wake(); },
-        end: error => { if (over) return; over = true; failure = error; wake(); },
+        add: text => {
+          if (over) return;
+          full += text; queue.push(text);
+          // The phone hangs up at this step. Codex finishes behind it, and the thread stays usable.
+          const cut = ending(full);
+          if (cut) { full = cut; over = true; }
+          wake();
+        },
+        end: error => { settle(!error); if (over) return; over = true; failure = error; wake(); },
       };
       this.turns.set(threadId, turn);
       const stop = () => {
+        if (over) return;
         turn.aborted = true;
         if (turn.id) this.call('turn/interrupt', { threadId, turnId: turn.id }).catch(() => {});
         turn.end(null);
@@ -177,8 +200,8 @@ export class Codex {
           if (over) { if (failure) throw failure; break; }
           await new Promise(go => { wake = go; });
         }
-        if (session && !signal.aborted && !turn.aborted && !failure && full.length > 0 && this.child && !this.closed) {
-          this.sessions.set(session, { threadId, key, effort: eff, messages: stripImages(messages), reply: full, at: Date.now() });
+        if (session && !turn.aborted && !failure && full.length > 0 && this.child && !this.closed) {
+          this.sessions.set(session, { threadId, key, effort: eff, messages: stripImages(messages), reply: full, settled, at: Date.now() });
           this.pruneSessions();
           saved = true;
         }
@@ -188,8 +211,9 @@ export class Codex {
         } else throw error;
       } finally {
         signal.removeEventListener('abort', stop);
-        this.turns.delete(threadId);
         if (!over) stop();
+        if (saved) settled.then(() => { if (this.turns.get(threadId) === turn) this.turns.delete(threadId); });
+        else this.turns.delete(threadId);
         if (!saved) this.unsubscribe(threadId);
       }
       if (!retryFresh) return;
@@ -201,6 +225,7 @@ export class Codex {
     this.spares = [];
     this.sessions.clear();
     this.child?.kill();
+    if (this.home) try { rmSync(this.home, { recursive: true, force: true }); } catch {}
   }
 }
 function why(info) {

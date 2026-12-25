@@ -26,7 +26,6 @@ struct SettingsPage: View {
     let signedIn: Bool
     let canSignIn: Bool
     let brain: Brain
-    let use: (Brain) -> Void
     let changed: () -> Void
     let go: (SettingsStep) -> Void
     let signOut: () -> Void
@@ -108,7 +107,7 @@ struct SettingsPage: View {
         }
         .sheet(isPresented: $helping) { HelpPage { helping = false } }
         .sheet(isPresented: $choosing, onDismiss: { mix = .saved }) {
-            YourAIPage(brain: brain, use: use, signIn: { choosing = false; go(.plan) }, changed: changed) { choosing = false }
+            YourAIPage(brain: brain, signIn: { choosing = false; go(.plan) }, changed: changed) { choosing = false }
         }
         .task(id: scene) {
             guard scene == .active else { return }
@@ -346,7 +345,7 @@ private struct SettingsPrivacy: View {
                 .confirmationDialog("Remove the pairing and local VPN?", isPresented: $removing, titleVisibility: .visible) {
                     Button("Remove pairing", role: .destructive, action: forget)
                 } message: {
-                    Text("Skydive can’t control this iPhone until you pair again.")
+                    Text("Kestrel can’t control this iPhone until you pair again.")
                 }
             }
         }

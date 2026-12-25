@@ -37,7 +37,7 @@ A plan is plain text, one JSON object to a line (`PlanStep`, `PlanPrompt`). No s
 | Service | Pays | Needs |
 | --- | --- | --- |
 | ChatGPT plan | Your subscription | [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/sign-in), OpenAI's way for open source apps |
-| Your Mac | Whatever Claude Code, Codex or Antigravity is signed in to | The bridge below, on the same Wi-Fi |
+| Your Mac | Whatever Claude Code, Codex or Antigravity is signed in to | The bridge below, on the same Wi-Fi or [from anywhere](#from-anywhere) |
 | OpenAI, Claude, Gemini, OpenRouter | Your API account | A key |
 | Other server | Nobody, or its owner | An address that speaks OpenAI's chat completions |
 
@@ -57,7 +57,21 @@ Each question and answer is sealed with that key (ChaCha20-Poly1305) and good on
 
 **Several accounts.** Your AI lists every Codex, Claude Code and Antigravity sign-in the bridge finds and marks the one in use. Pick another there. `node Bridge/accounts.mjs` lists them on the Mac, and `node Bridge/accounts.mjs add codex work` signs in to one more (also `claude` and `antigravity`, with any name). The iPhone gets their names, email addresses and plans, never a token or a folder. An account that has signed out gives an error and is never swapped for another.
 
-The iPhone can use one VPN at a time and Kestrel needs it, so a bridge behind Tailscale can't be reached during a call.
+### From anywhere
+
+```
+brew install tailscale
+bash Tools/anywhere.sh
+```
+
+This opens an internet address for the bridge with [Tailscale Funnel](https://tailscale.com/kb/1223/funnel) and keeps the bridge running. The first time, it prints a link to sign in, and perhaps one to allow Funnel. The iPhone doesn't need Tailscale. It can use one VPN at a time and Kestrel needs it.
+
+A paired iPhone learns the address the next time it reaches the bridge on Wi-Fi. A new link holds it already. The app tries the Wi-Fi first and the internet up to a second later. `bash Tools/anywhere.sh off` closes the address, `status` shows it.
+
+- Anyone can knock at that address, and its name appears in public certificate logs. Without the key they get nothing: at most eight unproven connections stay open, for up to 30 seconds each, and the oldest makes room.
+- Tailscale's relay passes on TLS it can't read. Inside it every line is sealed with your key as well.
+- The Mac has to be awake and online. The bridge keeps it awake while plugged in with the lid open.
+- On cellular alone, iOS still needs Airplane Mode for a moment when a session starts.
 
 ## What is shared
 
@@ -71,4 +85,4 @@ Words heard during a request don't replace it. The model gets both and says whet
 
 `make test` covers the planner, every service's format, the sign-in and both ends of the bridge offline. `bash Tests/Live/run.sh` runs whole requests against Apple's apps in a simulator, with a real model. It uses your plan.
 
-Not checked on a real iPhone yet: speech and reading the screen while another app is in front, the list of controls, ChatGPT sign-in, and the bridge over Wi-Fi.
+Not checked on a real iPhone yet: speech and reading the screen while another app is in front, the list of controls, ChatGPT sign-in, and the bridge from another network.

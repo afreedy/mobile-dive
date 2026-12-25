@@ -81,7 +81,7 @@ enum RouterProbe {
     let account = OfflineAccount()
     let controls = CallControlSync(save: { _ in true }, reload: {}, requestIdleRead: { false }, idleWasRead: { true }, retry: {})
     @Published var phase: SoloPhase = .idle
-    @Published var brain = Brain.skydive
+    @Published var brain = Brain.plan
     func use(_ next: Brain) { brain = next }
     func refresh() {}
     func connect(key: String) async -> String? { "OpenRouter didn’t accept that key." }
@@ -115,6 +115,8 @@ enum RouterProbe {
         if args.contains("--test-not-found") { UserDefaults.standard.set(true, forKey: "flight.completedSetup") }
         // Tests share one simulator, so a test that needs unfinished setup says so.
         if args.contains("--test-unfinished") { UserDefaults.standard.set(false, forKey: "flight.completedSetup") }
+        // The same goes for one that needs the provider a new owner has.
+        if args.contains("--test-first-provider") { ProviderBook.saved = ProviderBook() }
         guard let idx = args.firstIndex(of: "--test-preview"), args.indices.contains(idx + 1) else { return }
         let state = args[idx + 1]
         let completed = ["ready", "warming", "sharing", "listening", "question", "asking", "reply", "interrupted", "diving", "surfaced", "hearing", "held"].contains(state)

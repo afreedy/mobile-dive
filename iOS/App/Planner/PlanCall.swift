@@ -419,7 +419,7 @@ import Foundation
             }
             hands.saw(given?.1 ?? image?.full)
             let asking = now
-            var trace: Trace = [], wrote = [String](), first = 0.0, stop = false, stray = ""
+            var trace: Trace = [], wrote = [String](), first = 0.0, stop = false, whole = false, stray = ""
             func act(_ raw: String, nextRaw: String?) async {
                 guard !stop, !Task.isCancelled else { return }
                 if first == 0 { first = now; note("first step", since: asking) }
@@ -434,8 +434,8 @@ import Foundation
                 steps += 1
                 if !during.isEmpty, dive.asked != words, step.act != .ignore { dive = DiveLog(asked: words) }
                 counters[Self.kind(step.act), default: 0] += 1
-                if case .look = step.act { stop = true }
-                if step.ends { trace.append((step, .did(""))); stop = true; return }
+                if case .look = step.act { stop = true; whole = true }
+                if step.ends { trace.append((step, .did(""))); stop = true; whole = true; return }
                 let upcoming = nextRaw.flatMap { try? PlanStep.read($0) }
                 let outcome = await run(step, hands, next: upcoming)
                 trace.append((step, outcome))
@@ -458,7 +458,11 @@ import Foundation
                         await queue.finish(stray: reader.stray, error: error)
                     }
                 }
-                defer { producer.cancel() }
+                defer {
+                    // After the last step only the goodbye is missing. Hearing it keeps the
+                    // connection for the next plan, and hanging up would cost a new one.
+                    if whole, !Task.isCancelled { Task { try? await Task.sleep(for: .seconds(2)); producer.cancel() } } else { producer.cancel() }
+                }
                 while let raw = try await queue.pop() {
                     let peek = await queue.peek()
                     await act(raw, nextRaw: peek)
@@ -564,7 +568,7 @@ import Foundation
         case .allowance: .service("Your \(kind.name) allowance has run out for now.", by: kind.name)
         case .model: .service("\(kind.name) can’t use that model. Choose another one.", by: kind.name)
         case .unreachable where fault.code == "mac-denied": .service("Kestrel isn’t allowed to reach your Mac. Turn on Local Network for it in Settings, Privacy & Security.", by: kind.name)
-        case .unreachable: .service(kind == .mac ? "Couldn’t reach your Mac. Both need the same Wi-Fi." : "Couldn’t reach \(kind.name).", by: kind.name)
+        case .unreachable: .service(kind == .mac ? MacPair.saved?.away == nil ? "Couldn’t reach your Mac. Both need the same Wi-Fi." : "Couldn’t reach your Mac. Check that it’s awake, online and running the bridge." : "Couldn’t reach \(kind.name).", by: kind.name)
         default: FlightFault.service("\(kind.name) couldn’t plan that.", by: kind.name).traced(fault.code)
         }
     }

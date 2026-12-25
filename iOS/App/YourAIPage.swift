@@ -4,7 +4,6 @@ import SwiftUI
 /// the next call.
 struct YourAIPage: View {
     let brain: Brain
-    let use: (Brain) -> Void
     let signIn: () -> Void
     let changed: () -> Void
     let close: () -> Void
@@ -12,11 +11,6 @@ struct YourAIPage: View {
 
     var body: some View {
         FlightPage(title: "Your AI", id: "ai.done", close: close) {
-            FlightSection {
-                Choice(title: "Planner", note: "Any AI you already pay for", chosen: brain == .plan, id: "ai.plan") { use(.plan) }
-                Choice(title: "Skydive", note: "On your ChatGPT plan", chosen: brain == .skydive, id: "ai.skydive") { use(.skydive) }
-                Choice(title: "Your own mix", note: "On OpenRouter. Experimental", chosen: brain == .mix, id: "ai.mix") { use(.mix) }
-            }
             if brain == .plan { ProviderSections(signIn: signIn, changed: changed) } else if brain == .mix { MixSections(setup: $setup) } else {
                 Text("OpenAI hears you and sees your screen.").modifier(SmallPrint())
             }
@@ -28,28 +22,6 @@ struct SmallPrint: ViewModifier {
     func body(content: Content) -> some View {
         content.font(.footnote).foregroundStyle(FlightPalette.detail).lineSpacing(2)
             .fixedSize(horizontal: false, vertical: true)
-    }
-}
-
-private struct Choice: View {
-    let title: LocalizedStringKey
-    let note: LocalizedStringKey
-    let chosen: Bool
-    let id: String
-    let action: () -> Void
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.headline)
-                    Text(note).font(.footnote).foregroundStyle(FlightPalette.detail)
-                }
-                .fixedSize(horizontal: false, vertical: true).frame(maxWidth: .infinity, alignment: .leading)
-                Image(systemName: "checkmark").font(.body.weight(.semibold)).foregroundStyle(FlightPalette.good).opacity(chosen ? 1 : 0)
-            }
-            .padding(.vertical, 13).contentShape(Rectangle())
-        }
-        .buttonStyle(RowButton()).accessibilityAddTraits(chosen ? .isSelected : []).accessibilityIdentifier(id)
     }
 }
 

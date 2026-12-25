@@ -210,10 +210,10 @@ extension FlightFault {
         Self(code: 70, title: "Session ended", message: message)
     }
     static let microphone = Self(code: 71, title: "Microphone is off",
-        message: "Skydive can’t hear you without the microphone.",
+        message: "Kestrel can’t hear you without the microphone.",
         steps: ["Tap Open Settings and turn on Microphone."], fix: .appSettings)
-    static let noMedia = Self(code: 72, title: "Skydive isn’t getting your screen",
-        message: "The screen or microphone stopped reaching OpenAI.",
+    static let noMedia = Self(code: 72, title: "Kestrel isn’t getting your screen",
+        message: "The screen or microphone stopped reaching Kestrel.",
         steps: ["Start again, turn on Microphone and choose Share Entire Screen.",
                 "Check your internet connection. If you normally use a VPN, open the guide from Details to keep it connected."])
     static func service(_ message: String, by name: String = "Skydive") -> Self {

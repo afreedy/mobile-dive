@@ -95,14 +95,21 @@ export class Claude {
     if (!proc.alive) throw new Error('service');
     const queue = [];
     let wake = () => {}, over = false, failure = null, any = false, gotResult = false, resultError = null, full = '';
+    let cancelled = false;
     const finish = error => { if (over) return; over = true; failure = error; wake(); };
     proc.turn = {
-      onText: text => { any = true; full += text; queue.push(text); wake(); },
+      onText: text => {
+        if (over) return;
+        any = true; full += text; queue.push(text);
+        // The phone hangs up at this step. The rest is drained here, so the process lives on.
+        const cut = ending(full);
+        if (cut) { full = cut; finish(null); } else wake();
+      },
       onStop: () => { if (any) finish(null); },
       onResult: error => { gotResult = true; if (error) resultError = error; finish(error); },
       onExit: () => finish(!any && !signal.aborted ? new Error('service') : null),
     };
-    const stop = () => { proc.kill(); finish(null); };
+    const stop = () => { if (over) return; cancelled = true; proc.kill(); finish(null); };
     signal.addEventListener('abort', stop, { once: true });
     try {
       const payload = JSON.stringify({ type: 'user', message: { role: 'user', content: parts } }) + '\n';
@@ -112,11 +119,11 @@ export class Claude {
         if (over) { if (failure) throw failure; break; }
         await new Promise(go => { wake = go; });
       }
-      if (!any && !signal.aborted) throw new Error('service');
-      if (keepOpen && proc.alive && !signal.aborted && !gotResult) {
+      if (!any && !cancelled) throw new Error('service');
+      if (keepOpen && proc.alive && !cancelled && !gotResult) {
         proc.draining = new Promise(go => { proc.resolveDrain = go; });
       }
-      return { full, reusable: Boolean(keepOpen && proc.alive && !signal.aborted && !failure && !resultError && full.length > 0) };
+      return { full, reusable: Boolean(keepOpen && proc.alive && !cancelled && !failure && !resultError && full.length > 0) };
     } finally {
       signal.removeEventListener('abort', stop);
       proc.turn = null;
@@ -183,7 +190,7 @@ export class Claude {
   }
 }
 
-function waitDrain(draining, signal) {
+export function waitDrain(draining, signal) {
   return new Promise(resolve => {
     if (signal.aborted) return resolve(false);
     let done = false;
@@ -226,8 +233,20 @@ function normAssistant(text) {
     .replace(/\r\n/g, '\n')
     .split('\n')
     .map(l => l.trim())
-    .filter(l => l && !l.startsWith('```'))
+    // The phone keeps steps only, not a sentence around them.
+    .filter(l => l.startsWith('{'))
     .join('\n');
+}
+const last = new Set(['look', 'done', 'answer', 'ask', 'ignore', 'hangup']);
+/** The answer up to the step that ends a plan, once that step is whole. The phone reads no further. */
+export function ending(full) {
+  let at = 0;
+  while (at < full.length) {
+    const next = full.indexOf('\n', at), end = next < 0 ? full.length : next, line = full.slice(at, end).trim();
+    if (line.startsWith('{') && line.endsWith('}')) { try { if (last.has(JSON.parse(line).do)) return full.slice(0, end); } catch {} }
+    at = end + 1;
+  }
+  return null;
 }
 /** True iff `next` extends `prev` + `prevReply` by exactly one new owner turn. */
 export function isContinuation(prev, prevReply, next) {

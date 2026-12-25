@@ -261,6 +261,23 @@ private func item(_ words: String, _ y: Double, x: Double = 0.1, w: Double = 0.4
         check(try MacPair("mobiledive://mac?h=192.168.1.5&p=8765&k=\(key.base64URL)").port == 8765, "link")
         check(try MacPair("mobiledive://mac?h=a&p=1&k=\(key.base64URL)").tag == "17b2760320b0a43a", "announced name")
         for bad in ["", "https://mac?h=a&p=1&k=" + key.base64URL, "mobiledive://mac?h=a&p=99999&k=" + key.base64URL, "mobiledive://mac?h=a&p=1&k=AAAA"] { check((try? MacPair(bad)) == nil, "bad link") }
+        // Away from home.
+        let link = "mobiledive://mac?h=a&p=1&k=\(key.base64URL)"
+        let far = try MacPair(link + "&a=kestrel.example.ts.net"), old = Data(#"{"host":"a","port":1,"key":"\#(key.base64EncodedString())"}"#.utf8)
+        check(far.away == "kestrel.example.ts.net" && MacPair.place("m.ts.net")?.port == 443 && MacPair.place("m.ts.net:8443")?.port == 8443, "internet address")
+        for bad in ["", "a b", "a/b", "a:0", "a:x", "a:1:2", "é.net"] { check(MacPair.place(bad) == nil, "bad internet address \(bad)") }
+        check(try JSONDecoder().decode(MacPair.self, from: old).away == nil, "a pairing from before")
+        ProviderVault.kept["mac"] = old
+        let near = try MacPair(link)
+        MacPair.learn(Data("{}".utf8), for: near); check(MacPair.saved?.away == nil, "nothing to learn")
+        MacPair.learn(Data(#"{"away":"bad/one"}"#.utf8), for: near); check(MacPair.saved?.away == nil, "not an address")
+        var stranger = near; stranger.key = Data(repeating: 9, count: 32)
+        MacPair.learn(Data(#"{"away":"m.ts.net"}"#.utf8), for: stranger); check(MacPair.saved?.away == nil, "another Mac's hello")
+        MacPair.learn(Data(#"{"away":"m.ts.net"}"#.utf8), for: near); check(MacPair.saved?.away == "m.ts.net" && MacPair.saved?.host == "a", "learned from the Mac")
+        for last in [MacLink.Way.address, .name, .away] {
+            let ways = MacLink.order(last: last, away: true)
+            check(ways.last?.way == .away && ways.dropLast().allSatisfy { $0.wait < ways.last!.wait } && MacLink.order(last: last, away: false).count == 2, "the Wi-Fi goes first")
+        }
         // Lines from Bridge/seal.mjs, given by the script that runs this.
         if CommandLine.arguments.count > 1 {
             let list = try MacSeal.close(Data(#"{"models":["a:b"],"choices":[{"id":"a:b","name":"B","maker":"A","efforts":["low"]}]}"#.utf8), key: key, about: "id:0")

@@ -32,6 +32,7 @@ final class LocalEars: @unchecked Sendable {
     struct Words: Sendable, Equatable { let text: String; let final: Bool; var pause = false }
     private let line = AsyncThrowingStream<Words, Error>.makeStream()
     init(_ microphone: LiveVoice) {}
+    static func prewarm() async {}
     func open() async throws -> AsyncThrowingStream<Words, Error> { line.stream }
     func expect(_ names: [String]) {}
     func close() { line.continuation.finish() }

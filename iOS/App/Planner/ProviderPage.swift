@@ -29,11 +29,14 @@ struct ProviderSections: View {
             }
         }
         FlightSection(footer: "Takes over when the first is out of allowance or can’t be reached. It then gets your screen too.") {
-            Picker("Backup", selection: $book.backup) {
-                Text("None").tag(ProviderKind?.none)
-                ForEach(ProviderKind.allCases.filter { $0 != book.chosen && ProviderDesk.ready($0) }, id: \.self) { Text($0.name).tag(ProviderKind?.some($0)) }
+            LabeledContent("Backup") {
+                Picker("Backup", selection: $book.backup) {
+                    Text("None").tag(ProviderKind?.none)
+                    ForEach(ProviderKind.allCases.filter { $0 != book.chosen && ProviderDesk.ready($0) }, id: \.self) { Text($0.name).tag(ProviderKind?.some($0)) }
+                }
+                .labelsHidden().accessibilityIdentifier("provider.backup")
             }
-            .padding(.vertical, 6).accessibilityIdentifier("provider.backup")
+            .padding(.vertical, 6)
         }
         .onChange(of: book) { _, next in ProviderBook.saved = next; changed() }
     }
@@ -135,6 +138,7 @@ private struct ProviderDetail: View {
     @State private var note: String?
     @State private var working = false
     @State private var ready = false
+    @State private var leaving = false
 
     var body: some View {
         Form {
@@ -168,7 +172,12 @@ private struct ProviderDetail: View {
                 if ready { ModelRows(kind: kind, setup: $book[kind]) }
             }
             if ready, kind != .compatible {
-                Button("Disconnect", role: .destructive) { note = ProviderDesk.remove(kind); refresh() }.accessibilityIdentifier("provider.remove")
+                Button("Disconnect", role: .destructive) { leaving = true }.accessibilityIdentifier("provider.remove")
+                    .confirmationDialog("Disconnect \(kind.name)?", isPresented: $leaving, titleVisibility: .visible) {
+                        Button("Disconnect", role: .destructive) { note = ProviderDesk.remove(kind); refresh() }.accessibilityIdentifier("provider.remove.sure")
+                    } message: {
+                        Text(kind == .mac ? "You’ll need a new link from your Mac to connect again." : "You’ll need to connect it again to use it.")
+                    }
             }
         }
         .scrollContentBackground(.hidden).background { FlightPalette.paper.ignoresSafeArea() }

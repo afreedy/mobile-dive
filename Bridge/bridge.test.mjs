@@ -1,7 +1,7 @@
 // Offline. The engines are stand-ins, so nobody's allowance is used.
 import { Antigravity, group } from './antigravity.mjs';
-import { Claude, content, isContinuation, reason } from './claude.mjs';
-import { Codex } from './codex.mjs';
+import { Claude, content, ending, isContinuation, reason } from './claude.mjs';
+import { Codex, servers } from './codex.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { connect } from 'node:net';
@@ -320,8 +320,9 @@ test('Antigravity pre-warms spare sessions and reuses sessions on continuation t
   assert.equal(r2, '{"do":"tap","on":"ag-1"}', 'reused the same ACP session');
 
   const prompts = readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(e => e.method === 'session/prompt');
-  assert.equal(prompts[0].params.prompt.length, 2, 'first turn sends rules + user text');
-  assert.equal(prompts[1].params.prompt.length, 1, 'continuation omits duplicate rules');
+  assert.deepEqual(prompts.map(p => p.params.prompt.length), [1, 1], 'the rules are not part of what the owner says');
+  const news = readFileSync(logFile, 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(e => e.method === 'session/new');
+  assert.ok(news.every(e => e.params._meta.antigravity.systemPrompt.append === 'R'), 'they come with the session');
   assert.equal(prompts[1].params.prompt[0].text, 'next step', 'continuation sends only delta text');
 });
 
@@ -353,4 +354,111 @@ test('continuation matching normalizes PlanCall history and rejects partial/drop
     '{"do":"open","app":"Settings"}\n{"do":"tap","on":"Display"}',
     [{ owner: true, text: 'The owner says: hi' }, { owner: false, text: '{"do":"open","app":"Settings"}' }, { owner: true, text: 'next' }],
   ), 'partial step execution rejects reuse');
+});
+
+test('the door that faces the internet', { timeout: 10_000 }, async t => {
+  const door = new Door(key), start = async options => {
+    const server = serve(key, engines, { door, away: 'm.ts.net', ...options }).listen(0, '127.0.0.1');
+    t.after(() => server.close());
+    await new Promise(go => server.once('listening', go));
+    return server.address().port;
+  };
+  const inner = await start({}), outer = await start({ outside: true, patience: 400 });
+  const dial = port => { const link = connect(port, '127.0.0.1'); link.on('error', () => {}); link.gone = new Promise(go => link.on('close', go)); link.hello = new Promise(go => link.once('data', go)); t.after(() => link.destroy()); return link; };
+  const raw = body => close(Buffer.from(JSON.stringify(body)), key, 'ask');
+  const reply = (port, line) => new Promise(done => { const link = connect(port, '127.0.0.1', () => link.write(line + '\n')); let all = ''; link.on('data', d => { all += d; }); link.on('error', () => {}); link.on('close', () => done(all.split('\n').filter(Boolean).length)); });
+
+  assert.equal(String(open(String(await dial(outer).hello).trim(), key, 'here')), '{"away":"m.ts.net"}', 'names its address');
+  const line = raw(question());
+  assert.equal(await reply(outer, line), 4, 'the owner is answered');
+  assert.equal(await reply(inner, line), 1, 'not again at the other door');
+  assert.equal(await reply(outer, 'hello'), 1, 'a stranger gets only the sealed hello');
+
+  // Dripping doesn't buy time.
+  const slow = dial(outer), began = Date.now(), drip = setInterval(() => slow.write('x'), 50);
+  await slow.gone; clearInterval(drip);
+  assert.ok(Date.now() - began < 2_000, 'a stranger is out of time');
+  const big = dial(outer); await big.hello; big.write(Buffer.alloc(4_100_000, 120));
+  await big.gone;
+
+  const crowd = [];
+  for (let i = 0; i < 8; i++) { crowd.push(dial(outer)); await crowd[i].hello; }
+  assert.equal(await reply(outer, raw(question())), 4, 'a full house still lets the owner in');
+
+  // Once known, a connection outlives the stranger's time.
+  const keep = dial(outer); await keep.hello;
+  keep.write(raw(question({ keep: true })) + '\n');
+  await new Promise(go => setTimeout(go, 700));
+  assert.equal(keep.destroyed, false, 'the owner stays');
+});
+
+test('an answer ends with the step the phone stops at', () => {
+  const plan = '{"do":"open","app":"Clock"}\n{"do":"look"}';
+  assert.equal(ending(plan), plan);
+  assert.equal(ending(plan + '\n{"do":"tap","on":"x"}'), plan, 'nothing after it counts');
+  for (const open of ['', '{"do":"open","app":"Clock"}\n', '{"do":"loo', '{"do":"type","text":"done"}', 'look']) assert.equal(ending(open), null);
+  const next = [{ owner: true, text: 'a' }, { owner: false, text: plan }, { owner: true, text: 'b' }];
+  assert.ok(isContinuation([{ owner: true, text: 'a' }], 'Sure:\n' + plan, next), 'a sentence around the steps is not kept by the phone');
+});
+test('Codex runs without the tool servers of its owner', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-home-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.deepEqual(servers(dir), []);
+  writeFileSync(join(dir, 'config.toml'), 'model = "x"\n[mcp_servers.node_repl]\ncommand = "a"\n[mcp_servers.node_repl.env]\nK = "v"\n[mcp_servers."a b"]\nurl = "u"\n# [mcp_servers.gone]\n');
+  assert.deepEqual(servers(dir), ['node_repl', '"a b"']);
+});
+test('hanging up at the last step keeps the call, hanging up before it does not', { timeout: 10_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'tail-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // Each says its last step at once and takes its time to finish.
+  const codexBin = makeFakeBin(dir, 'codex', `
+    import { createInterface } from 'node:readline';
+    const out = m => process.stdout.write(JSON.stringify(m) + '\\n'); let n = 1;
+    createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method, params: p } = JSON.parse(line);
+      if (method === 'thread/start') return out({ id, result: { thread: { id: 'th-' + n++ } } });
+      if (id !== undefined) out({ id, result: {} });
+      if (method !== 'turn/start') return;
+      const threadId = p.threadId, slow = p.input[0].text.includes('SLOW');
+      out({ method: 'item/agentMessage/delta', params: { threadId, delta: slow ? '{"do":"open","app":"' + threadId + '"}\\n' : '{"do":"answer","text":"' + threadId + '"}' } });
+      setTimeout(() => out({ method: 'turn/completed', params: { threadId, turn: { id: 't', status: 'completed' } } }), 200);
+    });`);
+  const agyBin = makeFakeBin(dir, 'agy', `
+    import { createInterface } from 'node:readline';
+    const out = m => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n'); let n = 1;
+    createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method, params: p } = JSON.parse(line);
+      if (method === 'session/new') return out({ id, result: { sessionId: 'th-' + n++, models: { availableModels: [] } } });
+      if (method !== 'session/prompt') return id !== undefined && out({ id, result: {} });
+      const slow = p.prompt.at(-1).text.includes('SLOW');
+      out({ method: 'session/update', params: { sessionId: p.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: slow ? '{"do":"open","app":"' + p.sessionId + '"}\\n' : '{"do":"answer","text":"' + p.sessionId + '"}' } } } });
+      setTimeout(() => out({ id, result: { stopReason: 'end_turn' } }), 200);
+    });`);
+  const claudeBin = makeFakeBin(dir, 'claude', `
+    import { createInterface } from 'node:readline';
+    const out = m => process.stdout.write(JSON.stringify(m) + '\\n'), me = 'th-' + process.pid;
+    createInterface({ input: process.stdin }).on('line', line => {
+      const slow = line.includes('SLOW');
+      out({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: slow ? '{"do":"open","app":"' + me + '"}\\n' : '{"do":"answer","text":"' + me + '"}' } } });
+      setTimeout(() => out({ type: 'result', subtype: 'success' }), 200);
+    });`);
+  for (const [engine, model] of [[new Codex({ command: codexBin }), 'm'], [new Antigravity({ command: agyBin }), 'm-low'], [new Claude({ command: claudeBin }), 'm']]) {
+    t.after(() => engine.close());
+    const name = engine.constructor.name;
+    const turn = async messages => {
+      const phone = new AbortController();
+      let out = '';
+      for await (const text of engine.plan({ rules: 'R', model, session: 's', messages }, phone.signal)) { out += text; setTimeout(() => phone.abort(), 20); }
+      return out.trim();
+    };
+    const who = text => JSON.parse(text).text ?? JSON.parse(text).app;
+    const one = [{ owner: true, text: 'one' }], a = await turn(one);
+    // At once, while the first is still finishing.
+    const two = [...one, { owner: false, text: a }, { owner: true, text: 'two' }], b = await turn(two);
+    assert.equal(who(b), who(a), `${name} goes on in the same call`);
+    const three = [...two, { owner: false, text: b }, { owner: true, text: 'SLOW' }], c = await turn(three);
+    assert.equal(who(c), who(a));
+    assert.equal(engine.sessions.size, 0, `${name} drops a call cut short`);
+    assert.notEqual(who(await turn([...three, { owner: false, text: c }, { owner: true, text: 'four' }])), who(a), `${name} starts afresh`);
+  }
 });

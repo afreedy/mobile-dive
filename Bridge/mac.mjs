@@ -18,18 +18,28 @@ import { Accounts, antigravityAccounts, claudeAccounts, codexAccounts } from './
 
 const makers = { claude: 'Claude Code', codex: 'Codex', antigravity: 'Antigravity' };
 const biggest = 12_000_000, most = 4;
+// From the internet, someone who hasn't shown the key yet gets little room and little time.
+const strangers = 8, strangerSize = 4_000_000, strangerTime = 30_000;
 
-export function serve(key, engines, { log = () => {} } = {}) {
-  const door = new Door(key);
+/** `away` is the internet address the phone is told. `outside` is for the door that faces it. */
+export function serve(key, engines, { log = () => {}, away = '', outside = false, door = new Door(key), patience = strangerTime } = {}) {
+  const unknown = new Set();
   let busy = 0;
   return createServer(socket => {
-    let rest = [], size = 0, active = null;
+    let rest = [], size = 0, active = null, limit = outside ? strangerSize : biggest, late = null;
+    const known = () => { clearTimeout(late); unknown.delete(socket); limit = biggest; };
     socket.setNoDelay(true);
+    if (outside) {
+      unknown.add(socket);
+      // The oldest makes room, so holding every place open doesn't keep the owner out.
+      if (unknown.size > strangers) unknown.values().next().value.destroy();
+      late = setTimeout(() => socket.destroy(), patience);
+    }
     // Says who this is. Other apps on the phone, a VPN for one, can answer for an address nobody is at.
-    socket.write(close(Buffer.from('{}'), key, 'here') + '\n');
+    socket.write(close(Buffer.from(JSON.stringify(away ? { away } : {})), key, 'here') + '\n');
     socket.setTimeout(15_000, () => { if (!active) socket.destroy(); });
     socket.on('error', () => {});
-    socket.on('close', () => active?.abort());
+    socket.on('close', () => { clearTimeout(late); unknown.delete(socket); active?.abort(); });
 
     const takeLine = () => {
       if (active || socket.destroyed) return;
@@ -46,6 +56,7 @@ export function serve(key, engines, { log = () => {} } = {}) {
       let ask;
       // Someone without the key learns nothing, not even that it was wrong.
       try { ask = door.read(raw); } catch { return socket.destroy(); }
+      known();
       const over = active = new AbortController();
       socket.setTimeout(0);
       answer(ask, socket, over.signal).then(keep => {
@@ -58,7 +69,7 @@ export function serve(key, engines, { log = () => {} } = {}) {
 
     socket.on('data', chunk => {
       size += chunk.length;
-      if (size > biggest) return socket.destroy();
+      if (size > limit) return socket.destroy();
       rest.push(chunk);
       if (!active && chunk.includes(10)) takeLine();
     });
@@ -146,11 +157,20 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     codex: new Accounts(codexAccounts, options => new Codex(options)),
     antigravity: new Accounts(antigravityAccounts, options => new Antigravity(options)),
   };
-  const server = serve(key, engines, { log: line => console.log(new Date().toLocaleTimeString(), line) });
+  // Set by Tools/anywhere.sh: the address Tailscale Funnel answers at, and the port here it hands on to.
+  const away = process.env.AWAY || '', awayPort = Number(process.env.AWAY_PORT || port + 1), door = new Door(key);
+  const log = line => console.log(new Date().toLocaleTimeString(), line);
+  const server = serve(key, engines, { log, away, door });
+  if (away) {
+    // The same door, so a question used at one can't be used again at the other.
+    const outer = serve(key, engines, { log: line => log(`away: ${line}`), away, outside: true, door });
+    outer.on('error', error => { console.error(`Away port ${awayPort}: ${error.message}`); process.exit(1); });
+    outer.listen(awayPort, '127.0.0.1');
+  }
   server.on('error', error => { console.error(error.code === 'EADDRINUSE' ? `Port ${port} is in use. Is the bridge already running?` : error.message); process.exit(1); });
   server.listen(port, () => {
     announce(key, port);
-    const link = `mobiledive://mac?h=${encodeURIComponent(host)}&p=${port}&k=${key.toString('base64url')}`;
+    const link = `mobiledive://mac?h=${encodeURIComponent(host)}&p=${port}&k=${key.toString('base64url')}${away ? `&a=${encodeURIComponent(away)}` : ''}`;
     console.log('Ready. Keep this window open.\n');
     // For a phone that already has the link, so it isn't shown or copied again.
     if (process.argv.includes('--quiet')) return;

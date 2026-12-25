@@ -486,13 +486,13 @@ The message says what ended the call. Start again when you’re ready.
 
 **Microphone is off**
 
-Skydive can’t hear you without the microphone.
+Kestrel can’t hear you without the microphone.
 
 1. Tap Open Settings and turn on Microphone.
 
 ### MD-72
 
-**Skydive isn’t getting your screen**
+**Kestrel isn’t getting your screen**
 
 The screen or microphone stopped reaching OpenAI.
 

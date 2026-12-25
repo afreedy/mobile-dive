@@ -110,7 +110,7 @@ struct LiveView: View {
                 case .settings:
                     SettingsPage(
                         paired: setup.paired, signedIn: model.signedIn, canSignIn: setup.paired && (model.readyForLogin || model.brain.asksOnPage),
-                        brain: model.brain, use: model.use, changed: model.refresh,
+                        brain: model.brain, changed: model.refresh,
                         go: { step in
                             afterSheet = step
                             sheet = nil
