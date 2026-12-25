@@ -1,6 +1,6 @@
 // Claude Code as its owner installed and signed in to it. No tools, no settings,
 // no saved sessions: it only gets to write a plan.
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
 import { claudeEnv } from './accounts.mjs';
@@ -85,11 +85,29 @@ export class Claude {
       this.sessions.delete(oldest);
     }
   }
-  /** Names that always mean the newest one. */
+  /** Every version this account may use, as Claude Code itself lists them. The short names always mean the newest one. */
   async choices() {
-    await new Promise((yes, no) => execFile(this.command, ['--version'], error => error ? no(error) : yes()));
+    const found = named(await this.ask());
+    if (found.length) return found;
     const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
-    return [['sonnet', 'Sonnet'], ['haiku', 'Haiku'], ['opus', 'Opus'], ['fable', 'Fable']].map(([id, name]) => ({ id, name, efforts }));
+    return [['opus', 'Opus'], ['sonnet', 'Sonnet'], ['fable', 'Fable'], ['haiku', 'Haiku']].map(([id, name]) => ({ id, name, efforts }));
+  }
+  /** Its answer to a hello, before any question to a model. Nothing if it is too old to say. */
+  ask() {
+    return new Promise((yes, no) => {
+      const child = spawn(this.command, ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
+        '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--no-session-persistence'],
+        { cwd: tmpdir(), env: claudeEnv(this.config), stdio: ['pipe', 'pipe', 'ignore'] });
+      const end = models => { clearTimeout(timer); child.kill(); yes(models); };
+      const timer = setTimeout(end, 5_000);
+      child.on('error', error => { clearTimeout(timer); no(error); });
+      child.on('exit', () => end());
+      child.stdin.on('error', () => {});
+      createInterface({ input: child.stdout }).on('line', line => {
+        try { const event = JSON.parse(line); if (event.type === 'control_response') end(event.response?.response?.models); } catch {}
+      });
+      child.stdin.write(JSON.stringify({ type: 'control_request', request_id: 'models', request: { subtype: 'initialize' } }) + '\n');
+    });
   }
   async *runTurn(proc, parts, signal, keepOpen) {
     if (!proc.alive) throw new Error('service');
@@ -188,6 +206,13 @@ export class Claude {
     for (const entry of this.sessions.values()) entry.proc.kill();
     this.sessions.clear();
   }
+}
+
+/** Claude Code's list as the phone shows it. "Default" is one of the others under another name. */
+export function named(models) {
+  if (!Array.isArray(models)) return [];
+  return models.filter(m => m?.value && m.value !== 'default' && /^[\w.:-]+$/.test(m.value))
+    .map(m => ({ id: m.value, name: String(m.displayName || m.value), efforts: m.supportsEffort ? m.supportedEffortLevels ?? [] : [] }));
 }
 
 export function waitDrain(draining, signal) {

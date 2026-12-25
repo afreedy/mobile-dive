@@ -1,6 +1,6 @@
 // Offline. The engines are stand-ins, so nobody's allowance is used.
 import { Antigravity, group } from './antigravity.mjs';
-import { Claude, content, ending, isContinuation, reason } from './claude.mjs';
+import { Claude, content, ending, isContinuation, named, reason } from './claude.mjs';
 import { Codex, servers } from './codex.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -461,4 +461,17 @@ test('hanging up at the last step keeps the call, hanging up before it does not'
     assert.equal(engine.sessions.size, 0, `${name} drops a call cut short`);
     assert.notEqual(who(await turn([...three, { owner: false, text: c }, { owner: true, text: 'four' }])), who(a), `${name} starts afresh`);
   }
+});
+
+test('Claude Code lists its own versions', { timeout: 10_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'claude-list-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const models = [{ value: 'default', displayName: 'Default' }, { value: 'opus', displayName: 'Opus 5.6', supportsEffort: true, supportedEffortLevels: ['low', 'max'] },
+    { value: 'claude-opus-5-5', displayName: 'Opus 5.5', supportsEffort: true, supportedEffortLevels: ['low'] }, { value: 'claude-haiku-4-5', displayName: 'Haiku 4.5' }, { value: '--bad; x' }];
+  const talks = makeFakeBin(dir, 'talks', `process.stdin.once('data', () => console.log(JSON.stringify({ type: 'control_response', response: { response: { models: ${JSON.stringify(models)} } } })));`);
+  const want = [{ id: 'opus', name: 'Opus 5.6', efforts: ['low', 'max'] }, { id: 'claude-opus-5-5', name: 'Opus 5.5', efforts: ['low'] }, { id: 'claude-haiku-4-5', name: 'Haiku 4.5', efforts: [] }];
+  assert.deepEqual(await new Claude({ command: talks }).choices(), want);
+  assert.deepEqual(named(undefined), []);
+  const old = await new Claude({ command: makeFakeBin(dir, 'old', 'process.exit(1)') }).choices();
+  assert.deepEqual(old.map(m => m.id), ['opus', 'sonnet', 'fable', 'haiku'], 'an older one still gets the short names');
+  await assert.rejects(new Claude({ command: join(dir, 'missing') }).choices());
 });
