@@ -235,6 +235,7 @@ enum MacLink {
 
     private static let lastWay = OSAllocatedUnfairLock(initialState: Way.address)
     private static let muxPool = OSAllocatedUnfairLock(initialState: [MacMux]())
+    private static let dialing = OSAllocatedUnfairLock(initialState: [String: Task<MacMux, Error>]())
 
     /// Closes any idle pooled multiplexed connections (e.g. when a call ends) so no
     /// stale socket wakes the cellular radio later.
@@ -289,15 +290,28 @@ enum MacLink {
         for old in evicted { old.close() }
     }
 
+    /// Single-flight connection acquisition: concurrent callers (`warm`, `accounts`,
+    /// `models`, `plan`) share one Happy Eyeballs dial and one multiplexed `MacMux`.
     private static func acquire(_ pair: MacPair) async throws -> (mux: MacMux, reused: Bool) {
         if let existing = existingMux(for: pair) {
             return (existing, true)
         }
-        let (line, way) = try await reach(pair)
-        let network = MacNetwork.shared.current
-        let mux = MacMux(pair: pair, line: line, way: way, isCellular: network == .cellular || way == .away)
-        registerMux(mux)
-        return (mux, false)
+        let key = pair.tag
+        let (task, joined): (Task<MacMux, Error>, Bool) = dialing.withLock { map in
+            if let inflight = map[key] { return (inflight, true) }
+            let created = Task<MacMux, Error> {
+                defer { dialing.withLock { _ = $0.removeValue(forKey: key) } }
+                let (line, way) = try await reach(pair)
+                let network = MacNetwork.shared.current
+                let mux = MacMux(pair: pair, line: line, way: way, isCellular: network == .cellular || way == .away)
+                registerMux(mux)
+                return mux
+            }
+            map[key] = created
+            return (created, false)
+        }
+        let mux = try await task.value
+        return (mux, joined)
     }
 
     /// Pre-connects to the Mac, verifies its greeting, warms the selected engine over
@@ -464,10 +478,12 @@ private final class MacMux: @unchecked Sendable {
                 do {
                     let built = try MacSeal.binaryQuestion(kind, turn, model: model, effort: effort, accounts: accounts, key: pair.key, streamId: sid, rules: rules)
                     let slot = StreamSlot(id: built.id, streamId: sid, feed: feed, nextTimeout: nextTimeout)
-                    state.withLock { s in
-                        guard !s.closed else { return }
+                    let inserted: Bool = state.withLock { s in
+                        guard !s.closed && line.isOpen else { return false }
                         s.streams[sid] = slot
+                        return true
                     }
+                    guard inserted else { return nil }
                     armTimeout(for: slot, seconds: firstTimeout)
                     return (sid, built.id, built.frame)
                 } catch {
@@ -534,10 +550,10 @@ private final class MacMux: @unchecked Sendable {
 
     private func scheduleIdleCloseLocked(_ s: inout State) {
         s.idleTimer?.cancel()
-        // On cellular/Funnel: close shortly after idle (12s) while still near the active
-        // transfer so the socket never wakes the cellular radio minutes later.
-        // On Wi-Fi: keep warm for 120s with zero keepalive probes.
-        let delay: Duration = isCellular ? .seconds(12) : .seconds(120)
+        // Keep the socket passively open (zero keepalive packets) across natural pauses
+        // between voice commands so we neither pay a reconnect on the next turn nor send
+        // a premature FIN right after the 5-10s 5G RRC tail drops. Call end closes immediately.
+        let delay: Duration = isCellular ? .seconds(45) : .seconds(120)
         s.idleTimer = Task { [weak self] in
             do { try await Task.sleep(for: delay) } catch { return }
             guard let self else { return }
@@ -757,8 +773,11 @@ private final class MacLine: @unchecked Sendable {
     }
 
     func close() {
-        openFlag.withLock { $0 = false }
-        link.cancel()
+        let shouldCancel = openFlag.withLock { wasOpen -> Bool in
+            defer { wasOpen = false }
+            return wasOpen
+        }
+        if shouldCancel { link.cancel() }
     }
 
     private final class Once: @unchecked Sendable {

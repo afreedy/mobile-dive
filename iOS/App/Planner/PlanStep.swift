@@ -107,10 +107,23 @@ struct PlanStep: Equatable, Sendable {
             var fields: [String: Any] = ["direction": words("way") ?? "down", "amount": words("far") ?? "half"]
             if let at = try spot("at") { (fields["x"], fields["y"]) = thousandths(at) }
             act = .move(try moves("scroll", fields))
+        case "swipe":
+            var fields = [String: Any]()
+            if let duration = number("duration") { fields["duration"] = duration }
+            if let from = try spot("from"), let to = try spot("to") {
+                let a = thousandths(from), b = thousandths(to)
+                fields["from_x"] = a.0; fields["from_y"] = a.1; fields["to_x"] = b.0; fields["to_y"] = b.1
+            } else {
+                fields["direction"] = words("way") ?? ""
+                if let at = try spot("at") { (fields["x"], fields["y"]) = thousandths(at) }
+            }
+            act = .move(try moves("swipe", fields))
         case "drag":
             guard let from = try spot("from"), let to = try spot("to") else { throw Refused(why: "drag needs from and to.") }
             let a = thousandths(from), b = thousandths(to)
-            act = .move(try moves("drag", ["from_x": a.0, "from_y": a.1, "to_x": b.0, "to_y": b.1]))
+            var fields: [String: Any] = ["from_x": a.0, "from_y": a.1, "to_x": b.0, "to_y": b.1]
+            if body["fast"] as? Bool == true { fields["fast"] = true }
+            act = .move(try moves("drag", fields))
         case "press": act = .move(try moves("press", ["button": words("key") ?? "", "times": Int(min(max(number("times") ?? 1, 1), 60))]))
         case "wait": act = .wait(words("for"), min(max(number("seconds") ?? 2, 0.3), 10))
         case "all":
@@ -192,6 +205,9 @@ extension PlanStep {
         case .move(let gestures):
             switch gestures.first {
             case .home: return "Go to the Home Screen"
+            case let .drag(x, y, u, v, d) where d < 0.15:
+                if abs(v - y) >= abs(u - x) { return v < y ? "Swipe up" : "Swipe down" }
+                return u < x ? "Swipe left" : "Swipe right"
             case .drag: return "Move the page"
             case .spotlight: return "Open Search"
             case .switcher: return "Show open apps"

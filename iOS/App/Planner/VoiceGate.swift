@@ -22,6 +22,7 @@ final class EchoCanceller: @unchecked Sendable {
         var lagChecks = 0
         var refEnergySmooth: Float = 0
         var micEnergySmooth: Float = 0
+        var doubleTalkStreak = 0
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -81,6 +82,7 @@ final class EchoCanceller: @unchecked Sendable {
             s.refActiveUntil = 0
             s.lagLocked = false
             s.lagChecks = 0
+            s.doubleTalkStreak = 0
         }
     }
 
@@ -149,9 +151,11 @@ final class EchoCanceller: @unchecked Sendable {
             s.refEnergySmooth = s.refEnergySmooth * 0.75 + refRMS * 0.25
             s.micEnergySmooth = s.micEnergySmooth * 0.75 + preRMS * 0.25
 
-            // Double-talk detector (Geigel-inspired energy ratio): if mic is substantially louder
-            // than the active far-end playback, the owner is barging in — freeze adaptation.
-            let preDoubleTalk = s.refEnergySmooth > 0.002 && preRMS > max(0.035, s.refEnergySmooth * 1.45)
+            // Double-talk detector (Geigel-inspired energy ratio): freeze NLMS adaptation
+            // when near-end speech dominates speaker playback.
+            let strongPreDoubleTalk = s.refEnergySmooth > 0.002 && preRMS > max(0.11, s.refEnergySmooth * 1.90)
+            let moderatePreDoubleTalk = s.refEnergySmooth > 0.002 && preRMS > max(0.055, s.refEnergySmooth * 1.45)
+            let freezeAdapt = strongPreDoubleTalk || moderatePreDoubleTalk
 
             // Run 64-tap NLMS filter across the 20 ms frame.
             let taps = Self.filterTaps
@@ -170,7 +174,7 @@ final class EchoCanceller: @unchecked Sendable {
                 vDSP_dotpr(s.weights, 1, xVec, 1, &yHat, vDSP_Length(taps))
                 let err = inputMic[i] - yHat
                 errorOut[i] = err
-                if !preDoubleTalk {
+                if !freezeAdapt {
                     var power: Float = 0
                     vDSP_svesq(xVec, 1, &power, vDSP_Length(taps))
                     var step = (mu * err) / (power + eps)
@@ -184,10 +188,18 @@ final class EchoCanceller: @unchecked Sendable {
             let useCleaned = postRMS < preRMS
             let effectiveRMS = useCleaned ? postRMS : preRMS
 
-            // Detect user barge-in: either clear pre-AEC dominance or strong post-AEC residual
-            // that survives echo cancellation while far-end reference is playing.
-            let residualDoubleTalk = effectiveRMS > max(0.028, s.refEnergySmooth * 0.55)
-            let doubleTalk = preDoubleTalk || residualDoubleTalk
+            // Only trust post-AEC residual once the NLMS filter has locked lag and achieved real
+            // cancellation (>= 3.5 dB ERLE), and require 3 consecutive frames (60 ms) for moderate
+            // double-talk so Kestrel's own speaker output never self-triggers barge-in.
+            let convergedResidual = s.lagLocked && erleDB >= 3.5 && effectiveRMS > max(0.055, s.refEnergySmooth * 0.72)
+            if strongPreDoubleTalk {
+                s.doubleTalkStreak = 3
+            } else if moderatePreDoubleTalk || convergedResidual {
+                s.doubleTalkStreak += 1
+            } else {
+                s.doubleTalkStreak = 0
+            }
+            let doubleTalk = s.doubleTalkStreak >= 3
             return (Result(active: true, doubleTalk: doubleTalk, residualRMS: effectiveRMS, erleDB: erleDB), useCleaned ? errorOut : nil)
         }
         if let cleaned { mic = cleaned }

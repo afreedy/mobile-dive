@@ -136,7 +136,15 @@ extension PlanPhone {
                 guard await send([gesture], epoch: token) else { return index == 0 ? .held("It didn't arrive.") : .unsure("Only \(index) of \(gestures.count) arrived.") }
             }
             left = true
-            await settle(since: before, least: 0.08, most: 0.85, rest: 0.09)
+            let burstMove: Bool = {
+                guard step.check == nil, case .move = next?.act else { return false }
+                return true
+            }()
+            if burstMove {
+                await settle(since: before, least: 0.14, most: 0.35, rest: 0.08)
+            } else {
+                await settle(since: before, least: 0.08, most: 0.75, rest: 0.09)
+            }
         case .wait(let words, let seconds):
             if let words {
                 guard await met(.shows(words), within: seconds) else { return .held("\(words) didn't appear in \(Int(seconds.rounded())) seconds.") }
@@ -152,6 +160,11 @@ extension PlanPhone {
             guard await met(check, within: limit, resting: true) else {
                 let why = "It was sent, but \(describe(check)) didn't come true."
                 return step.acts ? .unsure(why) : .held(why)
+            }
+            // Wait for any in-flight navigation push/sheet animation to land before the
+            // next chunked step taps, so iOS doesn't drop touches on a sliding view.
+            if case .shows = check, next?.acts == true {
+                await settle(since: max(before, phone.changedAt - 0.001), least: 0.06, most: 0.35, rest: 0.10)
             }
         }
         return .did("")

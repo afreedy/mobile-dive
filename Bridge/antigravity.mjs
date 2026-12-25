@@ -71,12 +71,15 @@ export class Antigravity {
   }
   /** Every level is a model of its own there: `gemini-4-carbon-low`. */
   choices() {
+    if (this._choicesCache && Date.now() - this._choicesCache.at < 60_000) return Promise.resolve(this._choicesCache.list);
     return this.asking ??= (async () => {
       await this.start();
       const { sessionId, models } = await this.call('session/new', { cwd: this.home, mcpServers: [] });
       this.closeSession(sessionId);
       this.known = models.availableModels;
-      return group(this.known);
+      const list = group(this.known);
+      this._choicesCache = { at: Date.now(), list };
+      return list;
     })().finally(() => { this.asking = null; });
   }
   /** The full name, or nothing while the list isn't known. */

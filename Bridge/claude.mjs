@@ -87,10 +87,12 @@ export class Claude {
   }
   /** Every version this account may use, as Claude Code itself lists them. The short names always mean the newest one. */
   async choices() {
+    if (this._choicesCache && Date.now() - this._choicesCache.at < 60_000) return this._choicesCache.list;
     const found = named(await this.ask());
-    if (found.length) return found;
     const efforts = ['low', 'medium', 'high', 'xhigh', 'max'];
-    return [['opus', 'Opus'], ['sonnet', 'Sonnet'], ['fable', 'Fable'], ['haiku', 'Haiku']].map(([id, name]) => ({ id, name, efforts }));
+    const list = found.length ? found : [['opus', 'Opus'], ['sonnet', 'Sonnet'], ['fable', 'Fable'], ['haiku', 'Haiku']].map(([id, name]) => ({ id, name, efforts }));
+    this._choicesCache = { at: Date.now(), list };
+    return list;
   }
   /** Its answer to a hello, before any question to a model. Nothing if it is too old to say. */
   ask() {

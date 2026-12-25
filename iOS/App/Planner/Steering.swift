@@ -57,7 +57,7 @@ struct Echo {
     private let until: Double
     init(_ text: String, at now: Double) {
         reply = Steer.words(text)
-        until = now + 3 + 0.45 * Double(reply.count)
+        until = now + 3.5 + 0.45 * Double(reply.count)
     }
     func over(at now: Double) -> Bool { now > until }
     func matches(_ heard: String) -> Bool {
@@ -71,5 +71,33 @@ struct Echo {
             row = next
         }
         return Double(best) >= Double(heard.count) * 0.8
+    }
+    /// Matches short (1–4 word) interim ASR hypotheses that are prefixes or contiguous
+    /// slices of Kestrel's active spoken reply, preventing self-triggered barge-in on
+    /// the first few words of TTS while keeping explicit steering commands ("stop", "wait") instant.
+    func matchesInterim(_ heard: String) -> Bool {
+        let words = Steer.words(heard)
+        guard !words.isEmpty, !reply.isEmpty else { return false }
+        if Steer.read(words.joined(separator: " ")) != nil { return false }
+        if matches(heard) { return true }
+        guard words.count <= 4 else { return false }
+        func alike(_ h: String, _ r: String) -> Bool {
+            if h == r { return true }
+            if h.count >= 3, r.count >= 3, r.hasPrefix(h) || h.hasPrefix(r) { return true }
+            return false
+        }
+        if words.count <= reply.count {
+            for start in 0...(reply.count - words.count) {
+                var matched = 0
+                for j in 0..<words.count where alike(words[j], reply[start + j]) { matched += 1 }
+                if matched == words.count { return true }
+            }
+        }
+        if words.count <= 3 {
+            let opening = reply.prefix(6)
+            let hits = words.filter { w in opening.contains { alike(w, $0) } }.count
+            if hits >= 1 && hits * 2 >= words.count { return true }
+        }
+        return false
     }
 }

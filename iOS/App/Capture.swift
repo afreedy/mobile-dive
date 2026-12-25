@@ -76,6 +76,9 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     private var lastAccepted = 0.0
     private var frameWaiters = [(id: UInt64, after: Double, cont: CheckedContinuation<Bool, Never>)]()
     private var nextWaiterID: UInt64 = 1
+    // Reusable planar scratch buffers for YUV downscale-before-convert (confined to renderLock).
+    private var yScratch = Data()
+    private var cbCrScratch = Data()
     /// Only instantiated for foldable devices that require arbitrary crop/rotation.
     private lazy var renderer = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
     private let space = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -211,51 +214,72 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         }
 
         // Biplanar YCbCr 4:2:0 (420v / 420f) -> ARGB8888 via NEON-accelerated vImage.
+        // Scale planar Y (1 B/px) and CbCr (0.5 B/px) BEFORE YUV->ARGB conversion to avoid
+        // a 15 MB full-resolution ARGB allocation and convert 3.5x fewer pixels.
         guard CVPixelBufferGetPlaneCount(pixels) >= 2,
               let yBase = CVPixelBufferGetBaseAddressOfPlane(pixels, 0),
               let cbCrBase = CVPixelBufferGetBaseAddressOfPlane(pixels, 1) else { return nil }
+        let srcYWidth = CVPixelBufferGetWidthOfPlane(pixels, 0)
+        let srcYHeight = CVPixelBufferGetHeightOfPlane(pixels, 0)
+        let srcCbCrWidth = CVPixelBufferGetWidthOfPlane(pixels, 1)
+        let srcCbCrHeight = CVPixelBufferGetHeightOfPlane(pixels, 1)
         var srcYp = vImage_Buffer(
             data: yBase,
-            height: vImagePixelCount(CVPixelBufferGetHeightOfPlane(pixels, 0)),
-            width: vImagePixelCount(CVPixelBufferGetWidthOfPlane(pixels, 0)),
+            height: vImagePixelCount(srcYHeight),
+            width: vImagePixelCount(srcYWidth),
             rowBytes: CVPixelBufferGetBytesPerRowOfPlane(pixels, 0)
         )
         var srcCbCr = vImage_Buffer(
             data: cbCrBase,
-            height: vImagePixelCount(CVPixelBufferGetHeightOfPlane(pixels, 1)),
-            width: vImagePixelCount(CVPixelBufferGetWidthOfPlane(pixels, 1)),
+            height: vImagePixelCount(srcCbCrHeight),
+            width: vImagePixelCount(srcCbCrWidth),
             rowBytes: CVPixelBufferGetBytesPerRowOfPlane(pixels, 1)
         )
         var convInfo = is420f ? Self.yuvToArgbFullInfo : Self.yuvToArgbVideoInfo
-        let fullRowBytes = width * 4
-        var fullData = Data(count: fullRowBytes * height)
-        let convErr: vImage_Error = fullData.withUnsafeMutableBytes { outRaw in
-            guard let dstPtr = outRaw.baseAddress else { return kvImageMemoryAllocationError }
-            var dst = vImage_Buffer(data: dstPtr, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: fullRowBytes)
-            return vImageConvert_420Yp8_CbCr8ToARGB8888(&srcYp, &srcCbCr, &dst, &convInfo, nil, 255, vImage_Flags(kvImageNoFlags))
-        }
-        guard convErr == kvImageNoError else { return nil }
+        let evenDstW = dstW & ~1
+        let evenDstH = dstH & ~1
+        let outW = evenDstW >= 2 ? evenDstW : dstW
+        let outH = evenDstH >= 2 ? evenDstH : dstH
+        let outRowBytes = outW * 4
+        var finalData = Data(count: outRowBytes * outH)
 
-        let finalData: Data
-        if dstW == width && dstH == height {
-            finalData = fullData
+        if outW == width && outH == height {
+            let convErr: vImage_Error = finalData.withUnsafeMutableBytes { outRaw in
+                guard let dstPtr = outRaw.baseAddress else { return kvImageMemoryAllocationError }
+                var dst = vImage_Buffer(data: dstPtr, height: vImagePixelCount(outH), width: vImagePixelCount(outW), rowBytes: outRowBytes)
+                return vImageConvert_420Yp8_CbCr8ToARGB8888(&srcYp, &srcCbCr, &dst, &convInfo, nil, 255, vImage_Flags(kvImageNoFlags))
+            }
+            guard convErr == kvImageNoError else { return nil }
         } else {
-            var scaled = Data(count: byteCount)
-            let scaleErr: vImage_Error = fullData.withUnsafeMutableBytes { srcRaw in
-                scaled.withUnsafeMutableBytes { dstRaw in
-                    guard let sPtr = srcRaw.baseAddress, let dPtr = dstRaw.baseAddress else { return kvImageMemoryAllocationError }
-                    var srcBuf = vImage_Buffer(data: sPtr, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: fullRowBytes)
-                    var dstBuf = vImage_Buffer(data: dPtr, height: vImagePixelCount(dstH), width: vImagePixelCount(dstW), rowBytes: dstRowBytes)
-                    return vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageNoFlags))
+            let cW = max(1, outW / 2)
+            let cH = max(1, outH / 2)
+            let yNeed = outW * outH
+            let cNeed = cW * 2 * cH
+            if yScratch.count < yNeed { yScratch = Data(count: yNeed) }
+            if cbCrScratch.count < cNeed { cbCrScratch = Data(count: cNeed) }
+            let pipeErr: vImage_Error = yScratch.withUnsafeMutableBytes { yRaw in
+                cbCrScratch.withUnsafeMutableBytes { cRaw in
+                    finalData.withUnsafeMutableBytes { outRaw in
+                        guard let yPtr = yRaw.baseAddress, let cPtr = cRaw.baseAddress, let dstPtr = outRaw.baseAddress else {
+                            return kvImageMemoryAllocationError
+                        }
+                        var scaledY = vImage_Buffer(data: yPtr, height: vImagePixelCount(outH), width: vImagePixelCount(outW), rowBytes: outW)
+                        let yErr = vImageScale_Planar8(&srcYp, &scaledY, nil, vImage_Flags(kvImageNoFlags))
+                        guard yErr == kvImageNoError else { return yErr }
+                        var scaledC = vImage_Buffer(data: cPtr, height: vImagePixelCount(cH), width: vImagePixelCount(cW), rowBytes: cW * 2)
+                        let cErr = vImageScale_CbCr8(&srcCbCr, &scaledC, nil, vImage_Flags(kvImageNoFlags))
+                        guard cErr == kvImageNoError else { return cErr }
+                        var dst = vImage_Buffer(data: dstPtr, height: vImagePixelCount(outH), width: vImagePixelCount(outW), rowBytes: outRowBytes)
+                        return vImageConvert_420Yp8_CbCr8ToARGB8888(&scaledY, &scaledC, &dst, &convInfo, nil, 255, vImage_Flags(kvImageNoFlags))
+                    }
                 }
             }
-            guard scaleErr == kvImageNoError else { return nil }
-            finalData = scaled
+            guard pipeErr == kvImageNoError else { return nil }
         }
         guard let provider = CGDataProvider(data: finalData as CFData) else { return nil }
         return CGImage(
-            width: dstW, height: dstH,
-            bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: dstRowBytes,
+            width: outW, height: outH,
+            bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: outRowBytes,
             space: space, bitmapInfo: Self.argbBitmapInfo,
             provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
         )

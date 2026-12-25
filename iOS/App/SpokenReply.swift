@@ -1,6 +1,7 @@
 import AVFAudio
 import Foundation
 import NaturalLanguage
+import os
 
 /// Reads Skydive's answers out loud, with the better voice or the phone's own.
 /// A call started in the background may have no app-managed audio session.
@@ -16,6 +17,8 @@ import NaturalLanguage
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
     private static let sound = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
+    /// Thread-safe gate telling the real-time mixer tap whether to feed AEC reference audio.
+    private let feedRef = OSAllocatedUnfairLock(initialState: false)
     /// When the better voice's last sound ends.
     private var until = 0.0
     /// What has been handed to a voice since the last silence.
@@ -61,6 +64,7 @@ import NaturalLanguage
         guard !systemSpeech, SpeechChoice.aloud,
               engine?.isRunning != true || player?.isPlaying != true else { return }
         // A stopped engine can restart and still play nothing. Use a new one.
+        engine?.mainMixerNode.removeTap(onBus: 0)
         engine?.stop()
         engine = nil
         player = nil
@@ -68,9 +72,30 @@ import NaturalLanguage
         engine.attach(player)
         do {
             try engine.connectNode(player, to: engine.mainMixerNode, format: Self.sound)
+            // Tap the real-time mixer output so the AEC reference buffer stays time-aligned
+            // with actual speaker playback (1x speed) instead of faster-than-realtime synthesis.
+            let mixerFormat = engine.mainMixerNode.outputFormat(forBus: 0)
+            if mixerFormat.sampleRate > 0, mixerFormat.channelCount > 0 {
+                let mic = self.microphone
+                let refGate = self.feedRef
+                engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { buffer, _ in
+                    guard refGate.withLock({ $0 }) else { return }
+                    let frames = Int(buffer.frameLength)
+                    guard frames > 0, let channel = buffer.floatChannelData?[0] else { return }
+                    var peak: Float = 0
+                    for i in 0..<frames {
+                        let mag = abs(channel[i])
+                        if mag > peak { peak = mag }
+                    }
+                    guard peak > 1e-4 else { return }
+                    let samples = Array(UnsafeBufferPointer(start: channel, count: frames))
+                    mic.reference(samples, sampleRate: buffer.format.sampleRate)
+                }
+            }
             try engine.start()
             try player.playAudio()
         } catch {
+            engine.mainMixerNode.removeTap(onBus: 0)
             engine.stop()
             return
         }
@@ -81,6 +106,7 @@ import NaturalLanguage
     /// The call is over.
     func finish() {
         stop()
+        engine?.mainMixerNode.removeTap(onBus: 0)
         engine?.stop()
         engine = nil
         player = nil
@@ -100,6 +126,7 @@ import NaturalLanguage
         if !more { hush() }
         // A system-managed voice may be using a different output route.
         let inEar = !systemSpeech && Self.inEar, open = inEar || SpeechChoice.open
+        feedRef.withLock { $0 = !inEar }
         microphone.speaking(muted: !open)
         // Asked, not told, when it ends. A missed callback would leave
         // Skydive deaf for the rest of the call.
@@ -119,8 +146,8 @@ import NaturalLanguage
                     for try await piece in pieces {
                         guard !Task.isCancelled else { return }
                         held += piece
-                        // Enough in hand first, so that a slow moment isn't heard.
-                        if better || held.count >= 5_760 { out() }
+                        // Buffer 160 ms first so playback starts briskly without stuttering.
+                        if better || held.count >= 3_840 { out() }
                     }
                 } catch {}
                 guard !Task.isCancelled else { return }
@@ -140,6 +167,7 @@ import NaturalLanguage
                 while now - start < thought + 0.5 || (speaking && now < limit)
             // The room still echoes for a moment.
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            feedRef.withLock { $0 = false }
             voiced = ""
             onSpoken?(String(format: "%.1f s · %@ voice after %d ms · %@ · microphone %@ · %@", now - start - thought, better ? "better" : "basic",
                              Int(thought * 1000), Self.output, open ? "open" : "paused", microphone.listening()))
@@ -153,6 +181,7 @@ import NaturalLanguage
         _ = microphone.listening()
     }
     private func hush() {
+        feedRef.withLock { $0 = false }
         voiced = ""
         if now < until {
             until = 0
@@ -171,9 +200,6 @@ import NaturalLanguage
         guard let player, let buffer = AVAudioPCMBuffer(pcmFormat: Self.sound, frameCapacity: AVAudioFrameCount(sound.count)) else { return }
         buffer.frameLength = buffer.frameCapacity
         sound.withUnsafeBufferPointer { buffer.floatChannelData![0].update(from: $0.baseAddress!, count: sound.count) }
-        if !Self.inEar {
-            microphone.reference(sound, sampleRate: Self.sound.sampleRate)
-        }
         player.scheduleBuffer(buffer, completionHandler: nil)
         until = max(until, now) + Double(sound.count) / Self.sound.sampleRate
     }

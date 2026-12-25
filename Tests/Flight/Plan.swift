@@ -347,6 +347,29 @@ private func item(_ words: String, _ y: Double, x: Double = 0.1, w: Double = 0.4
         check(said.matches("dark mode is on") && question.matches("should i book the earlier table or the later"), "its own voice")
         check(!question.matches("book the later one") && !question.matches("the earlier table please") && !said.matches("turn dark mode off again"), "an answer in the same words")
         check(!Echo("Say stop to stop.", at: 0).matches("stop") && !said.over(at: 12) && said.over(at: 16), "an echo ends")
+        // Short 1-3 word interims of Kestrel's own voice must be recognized as echo so TTS never cuts itself off.
+        let longReply = Echo("I checked your calendar and you have three meetings tomorrow.", at: 10)
+        check(longReply.matchesInterim("I checked") && longReply.matchesInterim("I check") && longReply.matchesInterim("checked your calendar"), "short TTS interim echo filtered")
+        check(!longReply.matchesInterim("stop") && !longReply.matchesInterim("wait") && !longReply.matchesInterim("open Spotify right now please"), "steering and distinct user utterances pass")
+
+        // Fast swipe flicks in all 4 directions and explicit from/to (duration < 0.15s so HID driver skips braking).
+        for way in ["up", "down", "left", "right"] {
+            let step = try! PlanStep.read(#"{"do":"swipe","way":"\#(way)","at":[500,600]}"#)
+            if case .move(let gestures) = step.act, case let .drag(_, _, _, _, d) = gestures.first {
+                check(d < 0.15 && gestures.first!.valid, "fast swipe \(way) valid flick")
+            } else { check(false, "swipe \(way) parsed as move") }
+        }
+        let customSwipe = try! PlanStep.read(#"{"do":"swipe","from":[500,720],"to":[500,80]}"#)
+        if case .move(let g) = customSwipe.act, case let .drag(x, y, _, v, d) = g.first {
+            check(abs(x - 0.5) < 0.01 && y > 0.7 && v < 0.1 && d < 0.15, "custom from/to fast swipe")
+        } else { check(false, "custom from/to swipe parsed") }
+        let fastDrag = try! PlanStep.read(#"{"do":"drag","from":[500,700],"to":[500,100],"fast":true}"#)
+        if case .move(let g) = fastDrag.act, case let .drag(_, _, _, _, d) = g.first {
+            check(d < 0.15, "drag with fast:true uses flick duration")
+        } else { check(false, "fast drag parsed") }
+        if case let .drag(_, y1, _, y2, d)? = PhoneMove.instant("swipe up") {
+            check(y2 < y1 && d < 0.15, "instant voice swipe up uses fast flick")
+        } else { check(false, "instant swipe up") }
         check(EarsEnd.hanging("open settings and tell me") && !EarsEnd.hanging("text me"), "tell me what")
         check(EarsEnd.hanging("turn on") && !EarsEnd.hanging("turn it on") && !EarsEnd.hanging("which version of iOS am I on") && !EarsEnd.hanging("which version of iOS I am on"), "on")
         check(EarsEnd.hanging("open settings and") && !EarsEnd.hanging("open settings"), "open ends")

@@ -52,7 +52,10 @@ struct EarsEnd {
         if ["stop", "stop it", "stop that", "cancel", "cancel it", "never mind", "nevermind", "forget it",
             "wait", "wait a second", "wait a sec", "hold on", "hang on", "pause", "pause it",
             "continue", "go on", "carry on", "keep going", "resume", "go ahead", "unpause",
-            "go home", "home screen", "go back", "scroll down", "scroll up"].contains(joined) {
+            "go home", "home screen", "go back", "scroll down", "scroll up",
+            "swipe up", "swipe down", "swipe left", "swipe right",
+            "quick swipe up", "quick swipe down", "quick swipe left", "quick swipe right",
+            "app switcher"].contains(joined) {
             return .immediateCommand
         }
         // Complete short verb + object commands ("open maps", "tap general", "turn on dark mode").

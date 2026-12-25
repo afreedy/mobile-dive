@@ -58,9 +58,26 @@ enum PhoneMove: Equatable {
             let (a, b) = Gesture.stroke(far, ahead: ["down", "right"].contains(way), sideways: ["left", "right"].contains(way),
                                         at: part("y").map { CGPoint(x: part("x") ?? 0.5, y: $0) })
             return .gestures([.drag(a.x, a.y, b.x, b.y, 0.16)])
+        case "swipe":
+            let duration = min(max((body["duration"] as? NSNumber)?.doubleValue ?? 0.10, 0.06), 0.14)
+            if let x = part("from_x"), let y = part("from_y"), let u = part("to_x"), let v = part("to_y"), x != u || y != v {
+                return .gestures([.drag(x, y, u, v, duration)])
+            }
+            let way = text("direction")
+            let anchor: CGPoint? = (part("x") != nil || part("y") != nil) ? CGPoint(x: part("x") ?? 0.5, y: part("y") ?? 0.5) : nil
+            guard let flick = Gesture.flick(way, at: anchor) else {
+                return .refused("direction is up, down, left or right (or give from and to).")
+            }
+            if case let .drag(x, y, u, v, _) = flick {
+                return .gestures([.drag(x, y, u, v, duration)])
+            }
+            return .gestures([flick])
         case "drag":
             guard let x = part("from_x"), let y = part("from_y"), let u = part("to_x"), let v = part("to_y"), x != u || y != v else {
                 return .refused("from and to must be two places on the picture.")
+            }
+            if (body["fast"] as? Bool) == true {
+                return .gestures([.drag(x, y, u, v, 0.10)])
             }
             // iOS ignores the first ten points of a movement up or down, so a wheel
             // would stop one number short.
@@ -121,10 +138,14 @@ enum PhoneMove: Equatable {
         switch plain {
         case "go home", "go to the home screen", "go to home screen": return .home
         case "go back", "back": return .drag(0.004, 0.5, 0.72, 0.5, 0.2)
-        case "scroll down", "swipe up": return .drag(0.5, 0.72, 0.5, 0.28, 0.16)
-        case "scroll up", "swipe down": return .drag(0.5, 0.28, 0.5, 0.72, 0.16)
-        case "scroll left", "swipe right": return .drag(0.2, 0.5, 0.8, 0.5, 0.16)
-        case "scroll right", "swipe left": return .drag(0.8, 0.5, 0.2, 0.5, 0.16)
+        case "scroll down": return .drag(0.5, 0.72, 0.5, 0.28, 0.16)
+        case "scroll up": return .drag(0.5, 0.28, 0.5, 0.72, 0.16)
+        case "scroll left": return .drag(0.2, 0.5, 0.8, 0.5, 0.16)
+        case "scroll right": return .drag(0.8, 0.5, 0.2, 0.5, 0.16)
+        case "swipe up", "quick swipe up", "flick up": return Gesture.flick("up", at: nil)
+        case "swipe down", "quick swipe down", "flick down": return Gesture.flick("down", at: nil)
+        case "swipe left", "quick swipe left", "flick left": return Gesture.flick("left", at: nil)
+        case "swipe right", "quick swipe right", "flick right": return Gesture.flick("right", at: nil)
         case "open spotlight", "open search", "spotlight": return .spotlight
         case "show open apps", "open app switcher", "app switcher": return .switcher
         case "press return", "press enter", "hit return", "hit enter": return .enter
@@ -214,6 +235,9 @@ enum PhoneMove: Equatable {
             tool("scroll", "Show more of a page or list. down shows what is further down.",
                  ["direction": choice(["down", "up", "left", "right"]), "amount": choice(["little", "half", "page"]),
                   "y": number("the middle of what should scroll, if a keyboard, a panel or something else covers part of the screen, " + down)], needs: ["direction", "amount"]),
+            tool("swipe", "Fast flick in finger direction (up closes app cards in App Switcher or dismisses banners, down dismisses sheets, left/right swipes rows or cards).",
+                 ["direction": choice(["up", "down", "left", "right"]),
+                  "x": number("optional start x, " + across), "y": number("optional start y, " + down)], needs: ["direction"]),
             tool("type_text", "Type plain text into the focused field.",
                  ["text": words("what to type"), "submit": ["type": "boolean", "description": "press Return afterwards"]], needs: ["text"]),
             tool("open_app", "Open or switch to an installed app by its name on the Home Screen, from anywhere. The stopwatch and timers are in Clock.", ["name": words("the app's name")], needs: ["name"]),

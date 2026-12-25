@@ -896,8 +896,16 @@ pub unsafe extern "C" fn rr_device_tap(device: *mut RRDevice, x: f64, y: f64) ->
 #[no_mangle]
 pub unsafe extern "C" fn rr_device_swipe(device: *mut RRDevice, x1: f64, y1: f64, x2: f64, y2: f64, duration_ms: u32) -> *mut c_char {
     let input = on_screen(&[x1, y1, x2, y2]).and_then(|()| {
-        if (50..=5000).contains(&duration_ms) { Ok(Input::Touch(drag_steps((unit(x1), unit(y1)), (unit(x2), unit(y2)), (duration_ms / 16).max(2), 16))) }
-        else { Err("duration must be 50...5000 ms".into()) }
+        if !(50..=5000).contains(&duration_ms) { return Err("duration must be 50...5000 ms".into()); }
+        let (from, to) = ((unit(x1), unit(y1)), (unit(x2), unit(y2)));
+        // Fast swipes (<150 ms) are flicks (app switcher close, sheet/banner dismiss, card fling):
+        // release at full velocity without braking so iOS recognizes the flick momentum.
+        let steps = if duration_ms < 150 && from != to {
+            flick_steps(from, to, (duration_ms / 8).max(3), 8)
+        } else {
+            drag_steps(from, to, (duration_ms / 16).max(2), 16)
+        };
+        Ok(Input::Touch(steps))
     });
     unsafe { run(device, input) }
 }
@@ -1482,6 +1490,26 @@ fn drag_steps(from: (u16, u16), to: (u16, u16), samples: u32, every: u64) -> Vec
     }
     steps.push(Touch::At(finger(true, to.0, to.1)));
     if scroll {steps.push(Touch::Wait(50));}
+    steps.push(Touch::At(finger(false, to.0, to.1)));
+    steps
+}
+
+/// A fast flick: smooth 120 Hz steps with zero end-of-stroke braking or hold before lift,
+/// preserving high release velocity so iOS App Switcher cards, sheets and banners dismiss cleanly.
+fn flick_steps(from: (u16, u16), to: (u16, u16), samples: u32, every: u64) -> Vec<Touch> {
+    let samples = samples.max(2);
+    let mut steps = Vec::with_capacity(samples as usize * 2 + 2);
+    let along = |a: u16, b: u16, i: u32| {
+        let t = i as f64 / samples as f64;
+        // Slight ease-in so release speed at the end of the stroke is maximal.
+        let fraction = t * (0.85 + 0.15 * t);
+        (a as f64 + (b as f64 - a as f64) * fraction).round() as u16
+    };
+    for i in 0..samples {
+        steps.push(Touch::At(finger(true, along(from.0, to.0, i), along(from.1, to.1, i))));
+        steps.push(Touch::Wait(every));
+    }
+    steps.push(Touch::At(finger(true, to.0, to.1)));
     steps.push(Touch::At(finger(false, to.0, to.1)));
     steps
 }
@@ -2688,6 +2716,25 @@ mod tests {
         }
         let horizontal = drag_steps((30000,1000),(2000,1000),16,16);
         assert_eq!(horizontal.len(),34);
+    }
+
+    #[test]
+    fn fast_flick_releases_at_full_velocity() {
+        for (from, to) in [((32768, 48000), (32768, 6000)), ((52000, 32768), (8000, 32768))] {
+            let steps = flick_steps(from, to, 12, 8);
+            assert!(!steps.iter().any(|s| matches!(s, Touch::Wait(50))), "flick must not pause before lift");
+            assert!(matches!(steps[steps.len() - 2], Touch::At(_)));
+            assert!(matches!(steps[steps.len() - 1], Touch::At(ref c) if !c[0].touching));
+            let points: Vec<_> = steps.iter().filter_map(|s| match s {
+                Touch::At(c) if c[0].touching => Some((c[0].x, c[0].y)),
+                _ => None,
+            }).collect();
+            assert_eq!(points[0], from);
+            assert_eq!(*points.last().unwrap(), to);
+            let n = points.len();
+            let last_step = points[n - 1].0.abs_diff(points[n - 2].0).max(points[n - 1].1.abs_diff(points[n - 2].1));
+            assert!(last_step > 2500, "final segment should maintain high flick velocity, got {last_step}");
+        }
     }
 
     /// Each frame's two fingers, in pixels of a screen `size`.

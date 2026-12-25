@@ -197,14 +197,23 @@ export class Codex {
     }
   }
   async choices() {
+    const stamp = this.command ?? this.find().stamp;
+    const catalog = lean(this.folder);
+    const cacheKey = `${stamp}\0${catalog ?? ''}`;
+    if (this._choicesCache && this._choicesCache.key === cacheKey && Date.now() - this._choicesCache.at < 60_000) {
+      this.renew();
+      return this._choicesCache.list;
+    }
     // Asked of one with nothing changed: the list above is a copy, and only this brings it up to date.
     const plain = new Codex({ command: this.command, home: this.account, find: this.find });
     plain.full = true;
     let data;
     try { await plain.start(); ({ data } = await plain.call('model/list', {})); } finally { plain.close(); }
     this.renew();
-    return data.filter(m => m.inputModalities.includes('image'))
+    const list = data.filter(m => m.inputModalities.includes('image'))
       .map(m => ({ id: m.model, name: m.displayName ?? m.model, efforts: (m.supportedReasoningEfforts ?? []).map(e => e.reasoningEffort) }));
+    this._choicesCache = { key: cacheKey, at: Date.now(), list };
+    return list;
   }
   async *plan({ rules, messages, model, effort, session }, signal) {
     await this.start();

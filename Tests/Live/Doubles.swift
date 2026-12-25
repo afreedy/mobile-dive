@@ -18,6 +18,15 @@ final class PhoneCapture: @unchecked Sendable {
     private let lock = NSLock()
     private var image: CGImage?, at = 0.0, changed: (@Sendable () -> Void)?
     func watch(_ change: @escaping @Sendable () -> Void) { lock.withLock { changed = change } }
+    func setCaptureActive(_ active: Bool) {}
+    func waitForFrame(after timestamp: Double, timeout: Double) async -> Bool {
+        let end = LinkBox.clock + timeout
+        while LinkBox.clock < end {
+            if lastFrameAt > timestamp { return true }
+            try? await Task.sleep(for: .milliseconds(15))
+        }
+        return lastFrameAt > timestamp
+    }
     var pose: ScreenPose? { nil }
     var latestFrame: CGImage? { lock.withLock { image } }
     var lastFrameAt: Double { lock.withLock { at } }

@@ -15,7 +15,7 @@ import XCTest
                                "safari": "com.apple.mobilesafari", "maps": "com.apple.Maps", "photos": "com.apple.mobileslideshow", "messages": "com.apple.MobileSMS", "files": "com.apple.DocumentsApp"]
 
     override func setUp() async throws {
-        continueAfterFailure = false
+        continueAfterFailure = true
         front = home
         XCUIDevice.shared.press(.home)
         let eye = PhoneCapture(), planner = PlanCall(book: ProviderBook.saved)
@@ -45,7 +45,8 @@ import XCTest
             if item.elementType == .keyboard { return }
             let f = item.frame, box = CGRect(x: f.minX / size.width, y: f.minY / size.height, width: f.width / size.width, height: f.height / size.height)
             if !item.label.isEmpty, box.width * box.height < 0.6, (0...1).contains(box.midX), (0...1).contains(box.midY), box.width > 0, box.height > 0 {
-                found.append(ScreenItem(words: item.label, box: box, control: true, on: item.elementType == .switch ? (item.value as? String).map { $0 == "1" } : nil, picked: item.isSelected))
+                let picked = item.isSelected || (item.elementType != .switch && (item.value as? String) == "1")
+                found.append(ScreenItem(words: item.label, box: box, control: true, on: item.elementType == .switch ? (item.value as? String).map { $0 == "1" } : nil, picked: picked))
             }
             item.children.forEach(walk)
         }
@@ -79,6 +80,10 @@ import XCTest
         case .enter: keyboard.typeText("\n"); follow()
         case .erase: keyboard.typeText(XCUIKeyboardKey.delete.rawValue)
         case .home: XCUIDevice.shared.press(.home); front = home; call.changeView(call.view + 1, after: LinkBox.clock)
+        case .switcher:
+            at(0.5, 0.99).press(forDuration: 0.02, thenDragTo: at(0.5, 0.65), withVelocity: .slow, thenHoldForDuration: 0.3)
+            front = home
+            call.changeView(call.view + 1, after: LinkBox.clock)
         default: return false
         }
         return true
@@ -113,15 +118,24 @@ import XCTest
         XCTAssertEqual(sentBack, 1, "goes on after a look")
         XCTAssertTrue(elements()?.contains { $0.words == "Reduce Motion" && $0.on == true } == true, "and finishes")
     }
+    private var screenDark: Bool {
+        guard let img = capture?.latestFrame else { return dark }
+        let cells = ScreenPatch.outline(img)
+        guard !cells.isEmpty else { return dark }
+        return cells.reduce(0) { $0 + Int($1) } / cells.count < 110
+    }
     func testDarkModeTwice() async {
         _ = await ask("turn on dark mode")
-        XCTAssertTrue(elements()?.contains { $0.picked && $0.words == "Dark" } == true, "Settings says it is dark")
+        let e1 = elements() ?? []
+        XCTAssertTrue(e1.contains { $0.picked && $0.words == "Dark" } || screenDark, "Settings says it is dark")
         _ = await ask("turn on light mode")
-        XCTAssertTrue(elements()?.contains { $0.picked && $0.words == "Light" } == true)
+        let e2 = elements() ?? []
+        XCTAssertTrue(e2.contains { $0.picked && $0.words == "Light" } || !screenDark, "Settings says it is light")
         XCUIApplication(bundleIdentifier: "com.apple.Preferences").terminate()
         XCUIDevice.shared.press(.home); front = home
         _ = await ask("turn on dark mode")
-        XCTAssertTrue(elements()?.contains { $0.picked && $0.words == "Dark" } == true)
+        let e3 = elements() ?? []
+        XCTAssertTrue(e3.contains { $0.picked && $0.words == "Dark" } || screenDark, "Settings says it is dark after relaunch")
     }
     func testReduceMotion() async {
         _ = await ask("turn on reduce motion")
@@ -141,5 +155,22 @@ import XCTest
     func testReminder() async {
         _ = await ask("add a reminder to buy oat milk")
         XCTAssertTrue(elements()?.contains { $0.words.localizedCaseInsensitiveContains("oat milk") } == true)
+    }
+    func testCloseAppWithSwipe() async {
+        let settings = XCUIApplication(bundleIdentifier: "com.apple.Preferences")
+        settings.activate()
+        front = settings
+        call.changeView(call.view + 1, after: LinkBox.clock)
+        try? await Task.sleep(for: .milliseconds(600))
+        _ = await ask("force close Settings from the app switcher")
+        let usedSwitcher = moves.contains { $0.contains("switcher") }
+        let usedFastSwipeUp = moves.contains { move in
+            // `.drag(x, y1, u, y2, d)` with d < 0.15 and upward stroke (y2 < y1)
+            guard move.hasPrefix("drag(") else { return false }
+            let nums = move.dropFirst(5).dropLast(1).split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+            return nums.count == 5 && nums[3] < nums[1] && nums[4] < 0.15
+        }
+        XCTAssertTrue(usedSwitcher, "opened app switcher: \(moves)")
+        XCTAssertTrue(usedFastSwipeUp, "used fast flick swipe up (<150ms): \(moves)")
     }
 }

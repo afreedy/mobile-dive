@@ -94,6 +94,34 @@ enum Gesture:Codable, Equatable {
         }
         return (point(start),point(end))
     }
+    /// Fast high-velocity flick (100 ms, zero braking in HID driver) in finger direction:
+    /// "up" closes app cards / dismisses banners, "down" dismisses sheets, "left"/"right" swipes rows/cards.
+    static func flick(_ way:String,at place:CGPoint?)->Gesture? {
+        func clamp(_ v:Double,_ lo:Double,_ hi:Double)->Double { min(max(v,lo),hi) }
+        switch way {
+        case "up":
+            let x=clamp(place.map { Double($0.x) } ?? 0.5,0.08,0.92)
+            let y1=clamp(place.map { Double($0.y) } ?? 0.72,0.32,0.88)
+            let y2=max(0.06,y1-0.60)
+            return .drag(x,y1,x,y2,0.10)
+        case "down":
+            let x=clamp(place.map { Double($0.x) } ?? 0.5,0.08,0.92)
+            let y1=clamp(place.map { Double($0.y) } ?? 0.22,0.10,0.68)
+            let y2=min(0.92,y1+0.60)
+            return .drag(x,y1,x,y2,0.10)
+        case "left":
+            let y=clamp(place.map { Double($0.y) } ?? 0.5,0.08,0.92)
+            let x1=clamp(place.map { Double($0.x) } ?? 0.82,0.32,0.92)
+            let x2=max(0.06,x1-0.62)
+            return .drag(x1,y,x2,y,0.10)
+        case "right":
+            let y=clamp(place.map { Double($0.y) } ?? 0.5,0.08,0.92)
+            let x1=clamp(place.map { Double($0.x) } ?? 0.18,0.08,0.68)
+            let x2=min(0.94,x1+0.62)
+            return .drag(x1,y,x2,y,0.10)
+        default: return nil
+        }
+    }
     /// A finger that starts on the bottom edge leaves the app: iOS takes it for
     /// its own way Home, or to the app before. Start just above it.
     var staying:Gesture {
@@ -106,7 +134,7 @@ enum Gesture:Codable, Equatable {
         switch self {
         case let .tap(x,y):return good(x,y)
         case let .hold(x,y,d):return good(x,y) && (0.5...5).contains(d)
-        case let .drag(x,y,u,v,d):return good(x,y) && good(u,v) && (0.15...0.65).contains(d) && (x != u || y != v)
+        case let .drag(x,y,u,v,d):return good(x,y) && good(u,v) && (0.06...0.65).contains(d) && (x != u || y != v)
         case .text(let s):return !LaunchName.reserved(s) && (1...128).contains(s.utf8.count) && !s.unicodeScalars.contains{CharacterSet.controlCharacters.contains($0)}
         case .open(let name):return LaunchName.valid(name)
         case .home,.spotlight,.switcher,.enter,.erase:return true

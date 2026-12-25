@@ -35,7 +35,7 @@ import Foundation
             for _ in 0..<20 {
                 guard let self, active else { return }
                 let known = await names?() ?? []
-                if !known.isEmpty { ears.expect(known + ["Kestrel", "wait", "stop", "continue", "Wi-Fi", "Bluetooth", "AirDrop", "Do Not Disturb", "dark mode", "MRT"]); return }
+                if !known.isEmpty { ears.expect(known + ["Kestrel", "wait", "stop", "continue", "Wi-Fi", "Bluetooth", "AirDrop", "Do Not Disturb", "dark mode", "MRT", "swipe up", "swipe down", "swipe left", "swipe right", "app switcher"]); return }
                 await pause(1)
             }
         }
@@ -197,7 +197,7 @@ import Foundation
     private func listen(_ heard: LocalEars.Words) {
         let words = heard.text
         guard words.contains(where: { $0.isLetter || $0.isNumber }) else { return }
-        if echoes(words) { counters["echo", default: 0] += heard.final ? 1 : 0; return }
+        if echoes(words, interim: !heard.final) { counters["echo", default: 0] += heard.final ? 1 : 0; return }
         onHeard?(words)
         guard heard.final else {
             let interimSteer = Steer.read(words)
@@ -208,8 +208,18 @@ import Foundation
                     if interimSteered?.steer != interimSteer || now - (interimSteered?.at ?? 0) > 2.5 {
                         counters["bargeIn", default: 0] += 1
                         interimSteered = (interimSteer, now)
+                        spoken.removeAll()
                         onBargeIn?()
                         _ = steer(interimSteer)
+                    }
+                    return
+                }
+                if work == nil, !spoken.isEmpty, interimSteer == .stop {
+                    if interimSteered?.steer != .stop || now - (interimSteered?.at ?? 0) > 2.5 {
+                        counters["bargeIn", default: 0] += 1
+                        interimSteered = (.stop, now)
+                        spoken.removeAll()
+                        onBargeIn?()
                     }
                     return
                 }
@@ -222,8 +232,13 @@ import Foundation
                     return
                 }
             }
-            // Cut off Kestrel's own spoken reply immediately when the owner starts a new command.
-            if words.split(separator: " ").count >= 2 { onBargeIn?() }
+            // Only cut off Kestrel's own spoken reply mid-sentence on a clearly distinct
+            // multi-word utterance (>= 4 non-echo words) so clipped 1–3 word speaker echo
+            // never interrupts Kestrel while it reads its response.
+            if !spoken.isEmpty, words.split(separator: " ").count >= 4 {
+                spoken.removeAll()
+                onBargeIn?()
+            }
             // Hold taps briefly when the owner pauses mid-utterance during an active task.
             if work != nil, heard.pause { heldUntil = now + 1.5; epoch &+= 1 }
             if heard.pause { plan(early: words); return }
@@ -243,15 +258,16 @@ import Foundation
             }
         }
         if let word = finalSteer, steer(word) { return }
+        spoken.removeAll()
         onBargeIn?()
         defer { ahead = nil }
         ends.moved()
         begin(words)
     }
     private var spoken = [Echo]()
-    private func echoes(_ heard: String) -> Bool {
+    private func echoes(_ heard: String, interim: Bool = false) -> Bool {
         spoken.removeAll { $0.over(at: now) }
-        return spoken.contains { $0.matches(heard) }
+        return spoken.contains { interim ? $0.matchesInterim(heard) : $0.matches(heard) }
     }
 
     // MARK: Steering
@@ -594,8 +610,8 @@ import Foundation
             ready = nil
             var image: (full: CGImage, small: Data)?
             if given == nil {
-                if !(now - changedAt >= 0.10 && seenAt >= changedAt) {
-                    await hands.settle(since: changedAt - 0.001, least: 0, most: 0.40, rest: 0.09)
+                if !(now - changedAt >= 0.085 && seenAt >= changedAt) {
+                    await hands.settle(since: changedAt - 0.001, least: 0, most: 0.38, rest: 0.085)
                 }
                 image = await picture()
                 if image == nil { headway.blind(at: now); await waitFrame(until: now + 0.08); continue }
@@ -810,7 +826,7 @@ import Foundation
         return await work.value
     }
     func controls() async -> [ScreenItem]? {
-        if let cached = cachedControls, cached.at == changedAt, cached.view == view, now - cached.taken < 0.4 {
+        if let cached = cachedControls, cached.at == changedAt, cached.view == view, now - cached.taken < 1.5 {
             return cached.items
         }
         let at = changedAt, v = view

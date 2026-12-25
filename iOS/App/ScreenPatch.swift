@@ -19,15 +19,90 @@ enum ScreenPatch {
         decode: nil,
         renderingIntent: .defaultIntent
     )
-    /// ITU-R BT.601 integer luma weights for RGBX (R=77, G=150, B=29, X=0, divisor=256).
-    private static let lumaMatrix: [Int16] = [77, 150, 29, 0]
+    /// ITU-R BT.601 integer luma weights for RGBX, BGRX, and XRGB (divisor=256).
+    private static let lumaRGBA: [Int16] = [77, 150, 29, 0]
+    private static let lumaBGRA: [Int16] = [29, 150, 77, 0]
+    private static let lumaARGB: [Int16] = [0, 77, 150, 29]
 
-    /// Downscales a CGImage to `width x height` planar 8-bit luma using Accelerate/vImage,
-    /// falling back to CGContext only if vImage buffer init fails.
-    private static func downsampleLuma(_ image: CGImage, width: Int, height: Int) -> [UInt8]? {
+    private enum ChannelOrder { case rgba, bgra, argb }
+
+    /// Zero-copy access to a 32-bpp 8-bpc CGImage's backing pixel bytes when in a
+    /// standard RGB byte order, avoiding a 4 MB `vImageBuffer_InitWithCGImage` copy
+    /// on every frame diff and screenshot.
+    private static func withDirect32(_ image: CGImage, _ body: (inout vImage_Buffer, ChannelOrder) -> Bool) -> Bool {
+        guard image.bitsPerComponent == 8, image.bitsPerPixel == 32,
+              let colorSpace = image.colorSpace, colorSpace.model == .rgb,
+              let provider = image.dataProvider, let cfData = provider.data else { return false }
+        let rowBytes = image.bytesPerRow
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0, rowBytes >= width * 4,
+              CFDataGetLength(cfData) >= rowBytes * height,
+              let ptr = CFDataGetBytePtr(cfData) else { return false }
+        let alpha = image.alphaInfo
+        let order32Little = image.bitmapInfo.contains(.byteOrder32Little)
+        let order: ChannelOrder
+        switch alpha {
+        case .premultipliedFirst, .first, .noneSkipFirst:
+            order = order32Little ? .bgra : .argb
+        case .premultipliedLast, .last, .noneSkipLast:
+            order = order32Little ? .argb : .rgba
+        default:
+            return false
+        }
+        var buf = vImage_Buffer(
+            data: UnsafeMutableRawPointer(mutating: ptr),
+            height: vImagePixelCount(height),
+            width: vImagePixelCount(width),
+            rowBytes: rowBytes
+        )
+        return body(&buf, order)
+    }
+
+    /// Downscales a CGImage (or optional sub-rect without cropping copies) to `width x height`
+    /// planar 8-bit luma using zero-copy Accelerate/vImage, falling back to CGContext only if needed.
+    private static func downsampleLuma(_ image: CGImage, crop: CGRect? = nil, width: Int, height: Int) -> [UInt8]? {
+        var directResult: [UInt8]?
+        let usedDirect = withDirect32(image) { fullSrc, order in
+            var src = fullSrc
+            if let crop {
+                let x = max(0, min(image.width - 1, Int(crop.minX)))
+                let y = max(0, min(image.height - 1, Int(crop.minY)))
+                let w = max(1, min(image.width - x, Int(crop.width)))
+                let h = max(1, min(image.height - y, Int(crop.height)))
+                src = vImage_Buffer(
+                    data: fullSrc.data.advanced(by: y * fullSrc.rowBytes + x * 4),
+                    height: vImagePixelCount(h),
+                    width: vImagePixelCount(w),
+                    rowBytes: fullSrc.rowBytes
+                )
+            }
+            var scaled = vImage_Buffer()
+            guard vImageBuffer_Init(&scaled, vImagePixelCount(height), vImagePixelCount(width), 32, vImage_Flags(kvImageNoFlags)) == kvImageNoError else { return false }
+            defer { free(scaled.data) }
+            guard vImageScale_ARGB8888(&src, &scaled, nil, vImage_Flags(kvImageNoFlags)) == kvImageNoError else { return false }
+            var luma = [UInt8](repeating: 0, count: width * height)
+            let weights: [Int16] = switch order {
+            case .rgba: lumaRGBA
+            case .bgra: lumaBGRA
+            case .argb: lumaARGB
+            }
+            let err: vImage_Error = luma.withUnsafeMutableBytes { outRaw in
+                guard let base = outRaw.baseAddress else { return kvImageMemoryAllocationError }
+                var dst = vImage_Buffer(data: base, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width)
+                return weights.withUnsafeBufferPointer { mat in
+                    vImageMatrixMultiply_ARGB8888ToPlanar8(&scaled, &dst, mat.baseAddress!, 256, nil, 0, vImage_Flags(kvImageNoFlags))
+                }
+            }
+            if err == kvImageNoError { directResult = luma; return true }
+            return false
+        }
+        if usedDirect, let directResult { return directResult }
+
+        let targetImage = crop.flatMap { image.cropping(to: $0) } ?? image
         var format = rgbaFormat
         var src = vImage_Buffer()
-        if vImageBuffer_InitWithCGImage(&src, &format, nil, image, vImage_Flags(kvImageNoFlags)) == kvImageNoError {
+        if vImageBuffer_InitWithCGImage(&src, &format, nil, targetImage, vImage_Flags(kvImageNoFlags)) == kvImageNoError {
             defer { free(src.data) }
             var scaled = vImage_Buffer()
             if vImageBuffer_Init(&scaled, vImagePixelCount(height), vImagePixelCount(width), 32, vImage_Flags(kvImageNoFlags)) == kvImageNoError {
@@ -37,7 +112,7 @@ enum ScreenPatch {
                     let err: vImage_Error = luma.withUnsafeMutableBytes { outRaw in
                         guard let base = outRaw.baseAddress else { return kvImageMemoryAllocationError }
                         var dst = vImage_Buffer(data: base, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: width)
-                        return lumaMatrix.withUnsafeBufferPointer { mat in
+                        return lumaRGBA.withUnsafeBufferPointer { mat in
                             vImageMatrixMultiply_ARGB8888ToPlanar8(&scaled, &dst, mat.baseAddress!, 256, nil, 0, vImage_Flags(kvImageNoFlags))
                         }
                     }
@@ -50,7 +125,7 @@ enum ScreenPatch {
             guard let context = CGContext(data: bytes.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
                                           space: gray, bitmapInfo: 0) else { return false }
             context.interpolationQuality = .low
-            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            context.draw(targetImage, in: CGRect(x: 0, y: 0, width: width, height: height))
             return true
         }
         return drawn ? values : nil
@@ -74,9 +149,9 @@ enum ScreenPatch {
 
     private static func patch(_ image: CGImage, _ x: Double, _ y: Double) -> [UInt8]? {
         let w = Double(image.width), h = Double(image.height), across = w * 0.14, down = h * 0.05
-        let box = CGRect(x: min(max(0, x * w - across / 2), w - across), y: min(max(0, y * h - down / 2), h - down), width: across, height: down)
-        guard let part = image.cropping(to: box.integral) else { return nil }
-        return downsampleLuma(part, width: 16, height: 12)
+        let box = CGRect(x: min(max(0, x * w - across / 2), w - across), y: min(max(0, y * h - down / 2), h - down), width: across, height: down).integral
+        guard box.width >= 1, box.height >= 1 else { return nil }
+        return downsampleLuma(image, crop: box, width: 16, height: 12)
     }
 
     /// The screen in 48 by 96 grays, without the status bar.
@@ -84,8 +159,7 @@ enum ScreenPatch {
         let top = image.height * 7 / 100
         let keep = image.height - top
         guard image.width > 0, keep > 0 else { return [] }
-        let cropped = image.cropping(to: CGRect(x: 0, y: top, width: image.width, height: keep)) ?? image
-        return downsampleLuma(cropped, width: 48, height: 96) ?? []
+        return downsampleLuma(image, crop: CGRect(x: 0, y: top, width: image.width, height: keep), width: 48, height: 96) ?? []
     }
 
     /// A blinking cursor is too small to count. A checkbox or a digit isn't.
@@ -157,6 +231,37 @@ enum ScreenPatch {
     }
 
     private static func scaleRGB(_ image: CGImage, width: Int, height: Int) -> CGImage? {
+        var directOut: CGImage?
+        let usedDirect = withDirect32(image) { src, _ in
+            var dst = vImage_Buffer()
+            guard vImageBuffer_Init(&dst, vImagePixelCount(height), vImagePixelCount(width), 32, vImage_Flags(kvImageNoFlags)) == kvImageNoError else { return false }
+            let err = vImageScale_ARGB8888(&src, &dst, nil, vImage_Flags(kvImageNoFlags))
+            guard err == kvImageNoError else { free(dst.data); return false }
+            var format = vImage_CGImageFormat(
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                colorSpace: Unmanaged.passUnretained(image.colorSpace ?? srgb),
+                bitmapInfo: image.bitmapInfo,
+                version: 0,
+                decode: nil,
+                renderingIntent: .defaultIntent
+            )
+            var cgErr: vImage_Error = kvImageNoError
+            guard let result = vImageCreateCGImageFromBuffer(
+                &dst, &format,
+                { _, ptr in free(ptr) },
+                nil,
+                vImage_Flags(kvImageNoAllocate),
+                &cgErr
+            )?.takeRetainedValue(), cgErr == kvImageNoError else {
+                free(dst.data)
+                return false
+            }
+            directOut = result
+            return true
+        }
+        if usedDirect, let directOut { return directOut }
+
         var format = rgbaFormat
         var src = vImage_Buffer()
         guard vImageBuffer_InitWithCGImage(&src, &format, nil, image, vImage_Flags(kvImageNoFlags)) == kvImageNoError else { return nil }

@@ -16,8 +16,9 @@ enum PlanPrompt {
         {"do":"all","set":"off","only":"AM","skip":["7:30"]}  Set all switches in list (auto-scrolls); optional "only"/"skip" match row text ("all my alarms").
         {"do":"type","text":"milk","into":"Search","at":[500,90],"submit":true}  Tap field, type, Return if submit:true; omit into/at if focused.
         {"do":"scroll","way":"down","far":"half"}  way: down|up|left|right; far: little|half|page (down reveals below); optional "at" for one area.
+        {"do":"swipe","way":"up","at":[500,600]}  Fast flick in finger direction (up|down|left|right, or "from"/"to"): closes app cards in app_switcher, dismisses banners/sheets, swipes rows/cards.
         {"do":"hold","on":"Photo","at":[300,500],"seconds":1}  Long-press menus (icons, links, messages, photos).
-        {"do":"drag","from":[500,700],"to":[500,600]}  Sliders, rows, wheels (start on target value, end on middle).
+        {"do":"drag","from":[500,700],"to":[500,600]}  Sliders, rows, wheels (start on target value, end on middle; add "fast":true for quick flick).
         {"do":"press","key":"back"}  key: back|home|search|app_switcher|return|delete (delete takes "times").
         {"do":"wait","for":"Results","seconds":5}  Wait for text.
         {"do":"look"}  Stop for a new picture when next step is unknown.
@@ -35,7 +36,7 @@ enum PlanPrompt {
         RULES
         - Maximize verified action chunking: emit the complete multi-step sequence in one plan across all known pages (Apple and popular apps), chaining open, taps with expect checkpoints, typing, switch sets, and done so you finish in 1 turn whenever possible. Use "at" only for the current picture; on unseen pages omit "at" and use exact text (or end with look only when the next screen is genuinely unpredictable).
         - Emit all actions on the same picture in one burst (keypads, multiple switches, tap+type+submit).
-        - Stay in the current app unless another is needed. Opening Settings always starts at its top page (even if open)—use it instead of backing out. Tapping words lower on an unseen page auto-scrolls. If missing, scroll, search, or try another route.
+        - Stay in the current app unless another is needed. Opening Settings always starts at its top page (even if open)—use it instead of backing out. To force-close an app, press app_switcher then swipe up on its card. Tapping words lower on an unseen page auto-scrolls. If missing, scroll, search, or try another route.
         - Finish the whole request; fill gaps sensibly; do only what was asked; navigate/search if an answer isn't visible.
         - End with done in the same plan (put expect on the last action) when steps finish it; never add look just to verify. For questions, end with look, read the new picture, then answer. Never state an unseen result.
         - \(typing)
