@@ -10,7 +10,10 @@ import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir, networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { close, Door } from './seal.mjs';
+import {
+  close, closeRaw, openRaw, Door,
+  encodeFrame, FRAME_MAGIC, FRAME_HEADER_LEN, FRAME_REQUEST, FRAME_DATA, FRAME_CANCEL,
+} from './seal.mjs';
 import { Claude } from './claude.mjs';
 import { Codex } from './codex.mjs';
 import { Antigravity } from './antigravity.mjs';
@@ -27,7 +30,13 @@ export function serve(key, engines, { log = () => {}, away = '', outside = false
   let busy = 0;
   return createServer(socket => {
     let rest = [], size = 0, active = null, limit = outside ? strangerSize : biggest, late = null;
+    // Protocol mode auto-detected on first incoming byte: null (undecided) | 'binary' | 'line'.
+    let mode = null;
+    // Multiplexed active streams for v2 binary framing: streamId -> AbortController.
+    const streams = new Map();
     const known = () => { clearTimeout(late); unknown.delete(socket); limit = biggest; };
+    // Avoid idle cellular keepalives that trigger radio tail energy.
+    socket.setKeepAlive(false);
     socket.setNoDelay(true);
     if (outside) {
       unknown.add(socket);
@@ -37,9 +46,77 @@ export function serve(key, engines, { log = () => {}, away = '', outside = false
     }
     // Says who this is. Other apps on the phone, a VPN for one, can answer for an address nobody is at.
     socket.write(close(Buffer.from(JSON.stringify(away ? { away } : {})), key, 'here') + '\n');
-    socket.setTimeout(15_000, () => { if (!active) socket.destroy(); });
+    socket.setTimeout(15_000, () => { if (!active && streams.size === 0) socket.destroy(); });
     socket.on('error', () => {});
-    socket.on('close', () => { clearTimeout(late); unknown.delete(socket); active?.abort(); });
+    socket.on('close', () => {
+      clearTimeout(late);
+      unknown.delete(socket);
+      active?.abort();
+      for (const controller of streams.values()) controller.abort();
+      streams.clear();
+    });
+
+    const refreshIdleTimeout = () => {
+      if (socket.destroyed) return;
+      if (active || streams.size > 0) socket.setTimeout(0);
+      // Shorter passive idle close on outside/cellular door (no keepalive probes sent).
+      else socket.setTimeout(outside ? 90_000 : 180_000);
+    };
+
+    const takeBinary = () => {
+      if (socket.destroyed) return;
+      let buf = rest.length === 1 ? rest[0] : Buffer.concat(rest);
+      let offset = 0;
+      while (buf.length - offset >= FRAME_HEADER_LEN) {
+        if (buf[offset] !== FRAME_MAGIC) return socket.destroy();
+        const type = buf[offset + 1];
+        const streamId = buf.readUInt32BE(offset + 2);
+        const payloadLen = buf.readUInt32BE(offset + 6);
+        if (payloadLen > limit) return socket.destroy();
+        if (buf.length - offset < FRAME_HEADER_LEN + payloadLen) break;
+        const payload = buf.subarray(offset + FRAME_HEADER_LEN, offset + FRAME_HEADER_LEN + payloadLen);
+        offset += FRAME_HEADER_LEN + payloadLen;
+
+        if (type === FRAME_CANCEL) {
+          // Verify authenticated cancel frame so only the paired phone can abort a stream.
+          try { openRaw(payload, key, `v2:cancel:${streamId}`); } catch { return socket.destroy(); }
+          known();
+          const controller = streams.get(streamId);
+          if (controller) {
+            streams.delete(streamId);
+            controller.abort();
+            refreshIdleTimeout();
+          }
+        } else if (type === FRAME_REQUEST) {
+          let ask;
+          try { ask = door.readBinary(payload, streamId); } catch { return socket.destroy(); }
+          known();
+          // Duplicate streamId replaces/aborts any stale entry cleanly.
+          if (streams.has(streamId)) { streams.get(streamId).abort(); streams.delete(streamId); }
+          const controller = new AbortController();
+          streams.set(streamId, controller);
+          refreshIdleTimeout();
+          let seq = 0;
+          const sayBinary = body => {
+            if (socket.destroyed || controller.signal.aborted) return;
+            const sealed = closeRaw(Buffer.from(JSON.stringify(body), 'utf8'), key, `v2:ans:${streamId}:${seq++}`);
+            socket.write(encodeFrame(FRAME_DATA, streamId, sealed));
+          };
+          answer(ask, socket, controller.signal, sayBinary).then(() => {
+            if (streams.get(streamId) === controller) streams.delete(streamId);
+            refreshIdleTimeout();
+          }, () => {
+            if (streams.get(streamId) === controller) streams.delete(streamId);
+            socket.destroy();
+          });
+        } else {
+          return socket.destroy();
+        }
+      }
+      const tail = offset > 0 ? buf.subarray(offset) : buf;
+      rest = tail.length ? [tail] : [];
+      size = tail.length;
+    };
 
     const takeLine = () => {
       if (active || socket.destroyed) return;
@@ -58,11 +135,13 @@ export function serve(key, engines, { log = () => {}, away = '', outside = false
       try { ask = door.read(raw); } catch { return socket.destroy(); }
       known();
       const over = active = new AbortController();
-      socket.setTimeout(0);
-      answer(ask, socket, over.signal).then(keep => {
+      refreshIdleTimeout();
+      let index = 0;
+      const sayLine = body => { if (!socket.destroyed) socket.write(close(Buffer.from(JSON.stringify(body)), key, `${ask.id}:${index++}`) + '\n'); };
+      answer(ask, socket, over.signal, sayLine).then(keep => {
         if (active === over) active = null;
         if (!keep || socket.destroyed) return socket.end();
-        socket.setTimeout(180_000);
+        refreshIdleTimeout();
         if (rest.length) takeLine();
       }, () => socket.destroy());
     };
@@ -71,13 +150,16 @@ export function serve(key, engines, { log = () => {}, away = '', outside = false
       size += chunk.length;
       if (size > limit) return socket.destroy();
       rest.push(chunk);
-      if (!active && chunk.includes(10)) takeLine();
+      if (mode === null && chunk.length > 0) {
+        mode = rest[0][0] === FRAME_MAGIC ? 'binary' : 'line';
+      }
+      if (mode === 'binary') takeBinary();
+      else if (!active && chunk.includes(10)) takeLine();
     });
   });
-  async function answer(ask, socket, signal) {
-    let index = 0;
+
+  async function answer(ask, socket, signal, say) {
     const keep = ask.keep === true;
-    const say = body => { if (!socket.destroyed) socket.write(close(Buffer.from(JSON.stringify(body)), key, `${ask.id}:${index++}`) + '\n'); };
     if (busy >= most) { say({ error: 'busy' }); return keep; }
     busy++;
     const start = Date.now();
@@ -109,16 +191,21 @@ export function serve(key, engines, { log = () => {}, away = '', outside = false
         const [name, ...model] = String(ask.model).split(':'), engine = Object.hasOwn(engines, name) ? engines[name] : null;
         if (!engine || !/^[\w.\-\[\]]{1,80}$/.test(model.join(':')) || !(ask.effort == null || /^[a-z]{2,10}$/.test(ask.effort)) || !Array.isArray(ask.messages) || !ask.messages.length || !(ask.session == null || (typeof ask.session === 'string' && /^[\w-]{1,64}$/.test(ask.session)))) throw new Error('model');
         for await (const text of engine.plan({ rules: String(ask.rules ?? ''), messages: ask.messages, model: model.join(':'), effort: ask.effort, account: account(name), session: ask.session }, signal)) {
+          if (signal.aborted) break;
           first ||= Date.now() - start;
           say({ text });
         }
       } else throw new Error('service');
-      say({ done: true });
-      log(`${ask.kind} ${ask.model ?? ''}${ask.kind === 'plan' ? ` as ${ask.accounts?.[String(ask.model).split(':')[0]] ?? 'main'}` : ''} first ${first} ms, all ${Date.now() - start} ms`);
+      if (!signal.aborted) {
+        say({ done: true });
+        log(`${ask.kind} ${ask.model ?? ''}${ask.kind === 'plan' ? ` as ${ask.accounts?.[String(ask.model).split(':')[0]] ?? 'main'}` : ''} first ${first} ms, all ${Date.now() - start} ms`);
+      }
     } catch (error) {
-      const code = ['allowance', 'key', 'busy', 'model', 'account'].includes(error.message) ? error.message : 'service';
-      say({ error: code });
-      log(`${ask.kind} ${ask.model ?? ''} failed: ${code}`);
+      if (!signal.aborted) {
+        const code = ['allowance', 'key', 'busy', 'model', 'account'].includes(error.message) ? error.message : 'service';
+        say({ error: code });
+        log(`${ask.kind} ${ask.model ?? ''} failed: ${code}`);
+      }
     } finally { busy--; }
     return keep && !signal.aborted;
   }

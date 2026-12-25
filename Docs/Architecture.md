@@ -40,7 +40,7 @@ From build 24 the instructions treat a request as permission for everything it r
 
 A written reply goes to Skydive as the owner’s words. After an answer given in Mobile Dive, the app that was in front opens again. Its process ID is looked up on the phone, and nothing opens if that fails. Without notification permission, a question brings Mobile Dive to the front. Opening Mobile Dive no longer ends the call. Hanging up right after a question is refused twice, so the owner has time to answer.
 
-**Other sound.** From build 24 a call mixes with music and videos instead of stopping them. If another app takes the microphone, the app asks for it back every 1.5 seconds and ends the call after 20. Taps wait while the microphone is gone, so the owner can always say stop. Sound from a speaker can reach the microphone, and Skydive may take it for its owner.
+**Other sound.** From build 24 a call mixes with music and videos instead of stopping them. Sharing the microphone makes iOS move all sound to the earpiece, so the app asks for the speaker once the call starts and whenever that happens again. It leaves out Bluetooth hands-free, which would switch headphones to phone call sound. If another app takes the microphone, the app asks for it back every 1.5 seconds and ends the call after 20. Taps wait while the microphone is gone, so the owner can always say stop. Sound from a speaker can reach the microphone, and Skydive may take it for its owner.
 
 **Dropped calls.** If the call ends without a hangup while the owner is still sharing, the app dials again up to three times on the same screen and microphone. It tells Skydive its own last message and repeats no step. A used-up allowance or a refused account ends the call at once.
 

@@ -3,8 +3,12 @@ import Foundation
 /// Takes the shared microphone: 48 kHz mono Int16.
 protocol VoiceInput: AnyObject {
     func pushPCM(_ pcm: Data)
+    func pushPlaybackReference(_ samples: [Float], sampleRate: Double)
     var deliveredFrames: UInt { get }
     var droppedFrames: UInt { get }
+}
+extension VoiceInput {
+    func pushPlaybackReference(_ samples: [Float], sampleRate: Double) {}
 }
 extension SoloAudio: VoiceInput {}
 

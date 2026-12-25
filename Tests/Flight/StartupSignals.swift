@@ -71,6 +71,7 @@ private final class TestTracks {
     private let lock = NSLock()
     private var firstTracks: AsyncStream<Void>.Continuation?
     private var current: Int?, sink: Int? = 1, changed: Int?
+    private var frameWaiters = [(id: UInt64, after: Double, cont: CheckedContinuation<Bool, Never>)]()
     private var audioAt = 0.0, videoAt = 0.0, peak = 0.0
     var waiting: Bool { lock.withLock { firstTracks != nil } }
     func frame() { lock.withLock { current = 1; if audioAt > 0 { firstTracks?.yield(()) } } }

@@ -1,15 +1,18 @@
 // Offline. The engines are stand-ins, so nobody's allowance is used.
 import { Antigravity, group } from './antigravity.mjs';
 import { Claude, content, ending, isContinuation, named, reason } from './claude.mjs';
-import { Codex, newest, servers } from './codex.mjs';
+import { Codex, lean, newest, servers } from './codex.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { connect } from 'node:net';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { close, open, Door } from './seal.mjs';
+import {
+  close, open, closeRaw, openRaw, Door,
+  encodeFrame, packRequestPayload, FRAME_MAGIC, FRAME_HEADER_LEN, FRAME_REQUEST, FRAME_DATA, FRAME_CANCEL,
+} from './seal.mjs';
 import { serve, tag } from './mac.mjs';
 
 const key = Buffer.alloc(32, 5);
@@ -485,14 +488,155 @@ test('the newest Codex on the Mac is used, and an update is picked up', { timeou
   const files = [fake('a', '0.163.0'), fake('b', '0.179.0'), fake('c', '0.99.9'), makeFakeBin(dir, 'broken', 'process.exit(1)'), join(dir, 'missing')];
   assert.equal(newest(files).command, files[1], 'numbers, not letters, and a broken one is passed over');
   assert.equal(newest([]).command, 'codex');
-  const codex = new Codex({ find: () => newest(files) }); t.after(() => codex.close());
-  assert.equal((await codex.choices())[0].id, 'v0.179.0');
-  const first = codex.child;
-  await codex.choices(); assert.equal(codex.child, first, 'kept while nothing changed');
+  const home = join(dir, 'home'); mkdirSync(home);
+  const codex = new Codex({ home, find: () => newest(files) }); t.after(() => codex.close());
+  const first = async () => (await codex.choices())[0].id;
+  assert.equal(await first(), 'v0.179.0');
+  await codex.start(); const child = codex.child;
+  await first(); assert.equal(codex.child, child, 'kept while nothing changed');
   files.push(fake('d', '1.0.0'));
-  codex.turns.set('busy', { end() {} }); await codex.choices(); assert.equal(codex.child, first, 'not in the middle of a plan');
+  codex.turns.set('busy', { end() {} }); await first(); assert.equal(codex.child, child, 'not in the middle of a plan');
   codex.turns.clear();
-  assert.equal((await codex.choices())[0].id, 'v1.0.0');
+  assert.equal(await first(), 'v1.0.0'); assert.equal(codex.child, null);
+  await codex.start(); assert.equal(codex.using.command, files.at(-1));
   files.push(makeFakeBin(dir, 'e', `if (process.argv[2] === '--version') console.log('codex-cli 2.0.0'); else process.exit(1);`));
-  assert.equal((await codex.choices())[0].id, 'v1.0.0', 'one that will not start gives way');
+  assert.equal(await first(), 'v1.0.0', 'one that will not start gives way');
+});
+
+test('Codex gets its models without their tools, and does without the list if it is turned down', { timeout: 10_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-lean-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.equal(lean(dir), null);
+  const list = join(dir, 'models_cache.json'), save = name => writeFileSync(list, JSON.stringify({ models: [{ slug: name, context_window: 9, tool_mode: 'code_mode_only', multi_agent_version: 'v2', experimental_supported_tools: ['clock'] }] }));
+  save('one');
+  const [model] = JSON.parse(lean(dir)).models;
+  assert.deepEqual([model.slug, model.context_window, model.tool_mode, model.multi_agent_version, model.experimental_supported_tools], ['one', 9, null, null, []]);
+  const fake = (name, picky) => makeFakeBin(dir, name, `
+    if (${picky} && process.argv.some(a => a.startsWith('model_catalog_json'))) process.exit(1);
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => { const { id } = JSON.parse(line); if (id) console.log(JSON.stringify({ id, result: { data: [] } })); });`);
+  const codex = new Codex({ command: fake('fine', false), home: dir }); t.after(() => codex.close());
+  await codex.start(); assert.ok(codex.models);
+  const child = codex.child; await codex.choices(); assert.equal(codex.child, child);
+  save('two'); await codex.choices(); assert.equal(codex.child, null, 'a new list is taken up');
+  const picky = new Codex({ command: fake('picky', true), home: dir }); t.after(() => picky.close());
+  await picky.start(); assert.equal(picky.models, null); assert.ok(picky.child);
+});
+
+test('v2 zero-copy binary framing, stream multiplexing, and in-band cancel without socket teardown', { timeout: 10_000 }, async t => {
+  const seenImages = [];
+  let cancelledSlow = false;
+  const muxEngines = {
+    fast: {
+      async *plan({ messages }) {
+        const last = messages.at(-1);
+        if (last.image) seenImages.push(last.image);
+        yield 'fast:' + last.text;
+      },
+      choices: async () => [],
+    },
+    slow: {
+      async *plan(_, signal) {
+        yield 'slow:start';
+        await new Promise(go => signal.addEventListener('abort', go, { once: true }));
+        cancelledSlow = true;
+      },
+      choices: async () => [],
+    },
+  };
+  const server = serve(key, muxEngines).listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await new Promise(go => server.once('listening', go));
+  const { port } = server.address();
+
+  const link = connect(port, '127.0.0.1');
+  t.after(() => link.destroy());
+  let rawBuf = Buffer.alloc(0);
+  let greeted = false;
+  const frames = [];
+  const waiters = [];
+  const notify = () => { while (waiters.length && frames.length) waiters.shift()(frames.shift()); };
+
+  link.on('data', chunk => {
+    rawBuf = Buffer.concat([rawBuf, chunk]);
+    if (!greeted) {
+      const nl = rawBuf.indexOf(10);
+      if (nl < 0) return;
+      assert.equal(String(open(rawBuf.subarray(0, nl).toString(), key, 'here')), '{}');
+      rawBuf = rawBuf.subarray(nl + 1);
+      greeted = true;
+    }
+    while (rawBuf.length >= FRAME_HEADER_LEN) {
+      assert.equal(rawBuf[0], FRAME_MAGIC);
+      const type = rawBuf[1], sid = rawBuf.readUInt32BE(2), len = rawBuf.readUInt32BE(6);
+      if (rawBuf.length < FRAME_HEADER_LEN + len) break;
+      const payload = rawBuf.subarray(FRAME_HEADER_LEN, FRAME_HEADER_LEN + len);
+      rawBuf = rawBuf.subarray(FRAME_HEADER_LEN + len);
+      frames.push({ type, sid, payload });
+      notify();
+    }
+  });
+  const nextFrame = () => frames.length ? Promise.resolve(frames.shift()) : new Promise(go => waiters.push(go));
+
+  const sendReq = (sid, body) => {
+    const plain = packRequestPayload(body);
+    const sealed = closeRaw(plain, key, `v2:ask:${sid}`);
+    link.write(encodeFrame(FRAME_REQUEST, sid, sealed));
+  };
+  const sendCancel = sid => {
+    const sealed = closeRaw(Buffer.from('{}'), key, `v2:cancel:${sid}`);
+    link.write(encodeFrame(FRAME_CANCEL, sid, sealed));
+  };
+
+  // Start stream 1 (slow) and stream 2 (fast with raw binary JPEG bytes) concurrently on ONE socket!
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0x00, 0x10, 0x45, 0x78, 0x69, 0x66]);
+  sendReq(1, question({ model: 'slow:x', messages: [{ owner: true, text: 'hang' }] }));
+  sendReq(2, question({ model: 'fast:x', messages: [{ owner: true, text: 'quick', image: jpeg }] }));
+
+  const seqs = new Map(), byStream = new Map();
+  const readUntil = async predicate => {
+    while (!predicate()) {
+      const f = await nextFrame();
+      assert.equal(f.type, FRAME_DATA);
+      const seq = seqs.get(f.sid) ?? 0;
+      seqs.set(f.sid, seq + 1);
+      const msg = JSON.parse(openRaw(f.payload, key, `v2:ans:${f.sid}:${seq}`).toString('utf8'));
+      const list = byStream.get(f.sid) ?? [];
+      list.push(msg);
+      byStream.set(f.sid, list);
+    }
+  };
+
+  // Stream 2 finishes WITHOUT waiting for stream 1 (zero head-of-line blocking).
+  await readUntil(() => byStream.get(2)?.some(m => m.done) && byStream.get(1)?.length >= 1);
+  assert.deepEqual(byStream.get(2), [{ text: 'fast:quick' }, { done: true }]);
+  assert.equal(seenImages.length, 1);
+  assert.ok(Buffer.isBuffer(seenImages[0]), 'image stays raw binary Buffer without base64 on wire');
+  assert.deepEqual(seenImages[0], jpeg);
+
+  // In-band CANCEL aborts stream 1 WITHOUT closing the socket!
+  sendCancel(1);
+  for (let i = 0; i < 100 && !cancelledSlow; i++) await new Promise(go => setTimeout(go, 10));
+  assert.ok(cancelledSlow, 'in-band CANCEL aborted slow stream');
+  assert.equal(link.destroyed, false, 'socket remains open after in-band cancel');
+
+  // Stream 3 runs immediately on the exact same open socket.
+  sendReq(3, question({ model: 'fast:x', messages: [{ owner: true, text: 'after-cancel' }] }));
+  await readUntil(() => byStream.get(3)?.some(m => m.done));
+  assert.deepEqual(byStream.get(3), [{ text: 'fast:after-cancel' }, { done: true }]);
+});
+
+test('isContinuation preserves live bridge KV cache across ModelTurn.shortened compaction', () => {
+  const goal = { owner: true, text: 'The owner says: do all of it\nThe screen now:' };
+  const prev = [goal, { owner: false, text: '{"do":"open","app":"Settings"}' }];
+  for (let i = 0; i < 29; i++) {
+    prev.push({ owner: true, text: `report ${i}` });
+    prev.push({ owner: false, text: `{"do":"tap","on":"row ${i}"}` });
+  }
+  prev.push({ owner: true, text: 'report 29' });
+  const prevReply = '{"do":"tap","on":"row 29"}';
+  // Simulate ModelTurn.shortened keeping [goal, {"do":"look"}, ...last 38] + [prevReply, nextUser]
+  const compacted = [goal, { owner: false, text: '{"do":"look"}' }, ...prev.slice(-38), { owner: false, text: prevReply }, { owner: true, text: 'report 30' }];
+  assert.ok(isContinuation(prev, prevReply, compacted), 'compacted continuation preserves live session');
+  // Tampering with the previous reply still rejects reuse.
+  const broken = [...compacted.slice(0, -2), { owner: false, text: '{"do":"say","text":"stopped"}' }, { owner: true, text: 'report 30' }];
+  assert.ok(!isContinuation(prev, prevReply, broken), 'mismatched reply still rejects reuse');
 });

@@ -1,8 +1,8 @@
 #if DEBUG
+import Accelerate
 import SwiftUI
 import UIKit
 import WebKit
-import CoreImage
 
 /// Development builds only. Times every local part of an action on an already
 /// paired phone: the foreground lookup, taps, scrolls, typing, one trip to the
@@ -246,21 +246,43 @@ struct SpeedCheckView: UIViewControllerRepresentable {
     private func frames() async {
         let width = 706, height = 1536
         guard let screen = Self.picture(width, height) else { note("frame", "unavailable"); return }
-        var convert = [Double](), contrast = [Double](), prepare = [Double]()
-        let context = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
+        var convert = [Double](), contrast = [Double](), outline = [Double](), photo = [Double](), prepare = [Double]()
         let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
         let renderer = SkydiveRenderer(width: width, height: height)
         for _ in 0..<12 {
             var t = now
-            let source = CIImage(cvPixelBuffer: screen)
-            guard let image = context.createCGImage(source, from: source.extent, format: .RGBA8, colorSpace: space) else { continue }
+            guard CVPixelBufferLockBaseAddress(screen, .readOnly) == kCVReturnSuccess else { continue }
+            let rowBytes = CVPixelBufferGetBytesPerRow(screen)
+            let dstRowBytes = width * 4
+            var copied = Data(count: dstRowBytes * height)
+            if let base = CVPixelBufferGetBaseAddress(screen) {
+                copied.withUnsafeMutableBytes { outRaw in
+                    guard let dst = outRaw.baseAddress else { return }
+                    if rowBytes == dstRowBytes {
+                        memcpy(dst, base, dstRowBytes * height)
+                    } else {
+                        for r in 0..<height { memcpy(dst + r * dstRowBytes, base + r * rowBytes, dstRowBytes) }
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(screen, .readOnly)
+            guard let provider = CGDataProvider(data: copied as CFData),
+                  let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                                      bytesPerRow: dstRowBytes, space: space, bitmapInfo: bitmapInfo,
+                                      provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { continue }
             convert.append(now - t); t = now
             _ = ScreenFrame.hasContrast(image)
             contrast.append(now - t); t = now
+            _ = ScreenPatch.outline(image)
+            outline.append(now - t); t = now
+            _ = ScreenPatch.photo(image)
+            photo.append(now - t); t = now
             _ = await renderer.prepare(image, time: Date(), compareWith: nil)
             prepare.append(now - t)
         }
-        note("frameConvert", spread(convert)); note("frameContrast", spread(contrast)); note("framePrepare", spread(prepare))
+        note("frameConvert", spread(convert)); note("frameContrast", spread(contrast))
+        note("frameOutline", spread(outline)); note("framePhoto", spread(photo)); note("framePrepare", spread(prepare))
     }
     static func picture(_ width: Int, _ height: Int) -> CVPixelBuffer? {
         var made: CVPixelBuffer?

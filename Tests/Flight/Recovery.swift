@@ -3,7 +3,7 @@ import Foundation
 enum State { case live, background, ready }
 struct FakeApp {var applicationState=State.background;var isProtectedDataAvailable=true}
 struct Capture {
-    var latestFrame:Int?=1;var lastAudioAt=0.0
+    var latestFrame:Int?=1;var lastAudioAt=0.0;var level:Float=0
     var pose:ScreenPose?
     mutating func follow(_ next:ScreenPose){pose=next}
 }

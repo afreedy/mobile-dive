@@ -127,6 +127,13 @@ import XCTest
         _ = await ask("turn on reduce motion")
         XCTAssertTrue(elements()?.contains { $0.on == true && $0.words == "Reduce Motion" } == true)
     }
+    /// Up to 1.0 (32) every request ended after sixteen answers.
+    func testManyAnswers() async {
+        let before = call.counters["pictures"] ?? 0
+        let end = await ask("In Settings, go down and up between the top and the bottom of the list ten times. After every single scroll, look at a new picture before the next one, so only one scroll in each plan. Then say finished.", within: 170)
+        XCTAssertGreaterThan((call.counters["pictures"] ?? 0) - before, 16, "goes on past sixteen")
+        XCTAssertTrue(end.answer.localizedCaseInsensitiveContains("finish"), end.answer)
+    }
     func testVersion() async {
         let answer = await ask("which iOS version is on this phone?").answer
         XCTAssertTrue(answer.contains("27"), answer)

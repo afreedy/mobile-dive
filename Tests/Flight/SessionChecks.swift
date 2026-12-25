@@ -429,6 +429,14 @@ final class TestSession {
     var ended=false,active=true,alive=true,checking=false,pending=false
     var frame:CGImage?
     var lastFrameAt=1e9,lastContext=0.0,arriving=0.0,tapped=0.0,changed=0.0
+    func waitForFrame(after timestamp: Double, timeout: Double) async -> Bool {
+        if lastFrameAt > timestamp { return true }
+        let limit = now + timeout
+        while lastFrameAt <= timestamp, now < limit {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return lastFrameAt > timestamp
+    }
     var movedAt=0.0,switchedAt=0.0,sent=[(captured:Double,at:Double)](),settled=0,confirmed=0
     let beat:AsyncStream<Void>.Continuation?=nil
     func settle()async throws {settled+=1}

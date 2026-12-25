@@ -10,5 +10,5 @@ for words in "Turn on dark mode." "How much storage do I have left?" "Open Maps.
 done
 echo 'protocol VoiceInput: AnyObject { func pushPCM(_ pcm: Data); var deliveredFrames: UInt { get }; var droppedFrames: UInt { get } }' > "$work/Voice.swift"
 sed -i '' '1s/^/import Foundation\n/' "$work/Voice.swift"
-swiftc -swift-version 5 -parse-as-library iOS/App/LiveVoice.swift iOS/App/Planner/LocalEars.swift "$work/Voice.swift" Tests/Flight/Ears.swift -o "$work/ears"
+swiftc -swift-version 5 -parse-as-library iOS/App/LiveVoice.swift iOS/App/Planner/VoiceGate.swift iOS/App/Planner/LocalEars.swift "$work/Voice.swift" Tests/Flight/Ears.swift -o "$work/ears"
 "$work/ears" "$work"/[123].wav

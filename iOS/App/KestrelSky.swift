@@ -41,22 +41,31 @@ private struct SkySurface: UIViewRepresentable {
         view.colorPixelFormat = .bgra8Unorm
         view.clearColor = MTLClearColor(red: 0.36, green: 0.48, blue: 0.67, alpha: 1)
         view.framebufferOnly = true
-        view.preferredFramesPerSecond = ProcessInfo.processInfo.isLowPowerModeEnabled ? 30 : 60
+        let policy = ThermalEnvelope.shared.policy
+        let targetFPS = mood == .ready ? min(30, policy.metalFPS) : policy.metalFPS
+        view.preferredFramesPerSecond = targetFPS
         (view.layer as? CAMetalLayer)?.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         view.isUserInteractionEnabled = false
         view.delegate = context.coordinator
+        context.coordinator?.watchThermal(view: view)
         context.coordinator?.load { [weak view] in view?.setNeedsDisplay() }
         return view
     }
     func updateUIView(_ view: MTKView, context: Context) {
         guard let artist = context.coordinator else { view.isPaused = true; return }
+        let policy = ThermalEnvelope.shared.policy
         let changed = artist.flight.mood != mood || artist.still != still
         artist.flight.mood = mood
         artist.level = level
-        artist.still = still
+        artist.still = still || policy.pauseMetal
+        artist.externalPaused = paused
         if steps > artist.steps { artist.flight.step() }
         artist.steps = steps
-        let rests = paused || still
+        let targetFPS = mood == .ready ? min(30, policy.metalFPS) : policy.metalFPS
+        if view.preferredFramesPerSecond != targetFPS {
+            view.preferredFramesPerSecond = targetFPS
+        }
+        let rests = paused || still || policy.pauseMetal
         if view.isPaused != rests || view.enableSetNeedsDisplay != rests {
             view.enableSetNeedsDisplay = rests
             view.isPaused = rests
@@ -69,12 +78,37 @@ private struct SkySurface: UIViewRepresentable {
 /// Draws a frame. Main thread only, apart from reading the pictures.
 private final class SkyArtist: NSObject, MTKViewDelegate {
     let device: MTLDevice
-    var flight = BirdFlight(), level = 0.0, steps = 0, still = false, last = 0.0
+    var flight = BirdFlight(), level = 0.0, steps = 0, still = false, externalPaused = false, last = 0.0
+    private var thermalToken: UUID?
     private let queue: MTLCommandQueue, pictures: MTLRenderPipelineState, dots: MTLRenderPipelineState
     private let indices: MTLBuffer, buffers: [MTLBuffer]
     private let free = DispatchSemaphore(value: 3)
     private var turn = 0
     private var sky: MTLTexture?, bird: MTLTexture?, grass: MTLTexture?
+
+    deinit {
+        if let token = thermalToken { ThermalEnvelope.shared.removeObserver(token) }
+    }
+
+    func watchThermal(view: MTKView) {
+        if let token = thermalToken { ThermalEnvelope.shared.removeObserver(token) }
+        thermalToken = ThermalEnvelope.shared.observe { [weak self, weak view] policy in
+            Task { @MainActor in
+                guard let self, let view else { return }
+                let targetFPS = self.flight.mood == .ready ? min(30, policy.metalFPS) : policy.metalFPS
+                if view.preferredFramesPerSecond != targetFPS {
+                    view.preferredFramesPerSecond = targetFPS
+                }
+                let rests = self.externalPaused || self.still || policy.pauseMetal
+                if view.isPaused != rests || view.enableSetNeedsDisplay != rests {
+                    view.enableSetNeedsDisplay = rests
+                    view.isPaused = rests
+                    self.last = 0
+                    if rests { view.setNeedsDisplay() }
+                }
+            }
+        }
+    }
     /// Two pictures of two triangles, the bird, then the dots.
     private static let flat = 12, most = 46 * 11
 

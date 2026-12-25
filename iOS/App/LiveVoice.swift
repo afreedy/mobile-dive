@@ -17,16 +17,25 @@ final class LiveVoice: VoiceInput, @unchecked Sendable {
     private var room = 0.0, measured = 0
     private var delivered: UInt = 0, dropped: UInt = 0, loud = 0.0
     private var output: ((Data) -> Void)?
+    private var referenceOutput: (([Float], Double) -> Void)?
 
     var send: ((Data) -> Void)? {
         get { lock.withLock { output } }
         set { lock.withLock { output = newValue } }
     }
+    var sendReference: (([Float], Double) -> Void)? {
+        get { lock.withLock { referenceOutput } }
+        set { lock.withLock { referenceOutput = newValue } }
+    }
+    func pushPlaybackReference(_ samples: [Float], sampleRate: Double) {
+        let sink = lock.withLock { referenceOutput }
+        sink?(samples, sampleRate)
+    }
     var enabled: Bool {
         get { lock.withLock { on } }
         set { lock.withLock { on = newValue && !stopped; if !on { piece.removeAll(keepingCapacity: true); sum = 0; taken = 0 } } }
     }
-    func stop() { lock.withLock { on = false; stopped = true; output = nil; piece.removeAll() } }
+    func stop() { lock.withLock { on = false; stopped = true; output = nil; referenceOutput = nil; piece.removeAll() } }
     var deliveredFrames: UInt { lock.withLock { delivered } }
     var droppedFrames: UInt { lock.withLock { dropped } }
     func lost(_ frames: UInt) { lock.withLock { dropped += frames } }

@@ -228,10 +228,17 @@ export function waitDrain(draining, signal) {
   });
 }
 
+/** Converts raw binary JPEG Buffer (v2 framing) or legacy base64 string to base64. */
+export function imageBase64(image) {
+  if (!image) return null;
+  return Buffer.isBuffer(image) ? image.toString('base64') : String(image);
+}
+
 /** Single-message payload when continuing an existing live session. */
 export function deltaContent(last) {
   const parts = [];
-  if (last.image) parts.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: last.image } });
+  const data = imageBase64(last.image);
+  if (data) parts.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data } });
   parts.push({ type: 'text', text: last.text });
   return parts;
 }
@@ -239,7 +246,8 @@ export function deltaContent(last) {
 export function content(messages) {
   const last = messages.at(-1), before = messages.slice(0, -1);
   const parts = [];
-  if (last.image) parts.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: last.image } });
+  const data = imageBase64(last.image);
+  if (data) parts.push({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data } });
   parts.push({ type: 'text', text: flat(before) + last.text });
   return parts;
 }
@@ -262,6 +270,10 @@ function normAssistant(text) {
     .filter(l => l.startsWith('{'))
     .join('\n');
 }
+function sameMessage(a, b) {
+  if (Boolean(a.owner) !== Boolean(b.owner)) return false;
+  return a.owner ? normUser(a.text) === normUser(b.text) : normAssistant(a.text) === normAssistant(b.text);
+}
 const last = new Set(['look', 'done', 'answer', 'ask', 'ignore', 'hangup']);
 /** The answer up to the step that ends a plan, once that step is whole. The phone reads no further. */
 export function ending(full) {
@@ -273,16 +285,47 @@ export function ending(full) {
   }
   return null;
 }
-/** True iff `next` extends `prev` + `prevReply` by exactly one new owner turn. */
+/**
+ * True iff `next` extends `prev` + `prevReply` by exactly one new owner turn,
+ * OR is the exact `ModelTurn.shortened` compacted continuation of `prev` + `prevReply`
+ * (preserving live KV-cache sessions across client-side history compaction!).
+ */
 export function isContinuation(prev, prevReply, next) {
-  if (!Array.isArray(prev) || !Array.isArray(next) || next.length !== prev.length + 2) return false;
+  if (!Array.isArray(prev) || !Array.isArray(next) || next.length < 3) return false;
   if (!next.at(-1)?.owner || next.at(-2)?.owner) return false;
-  for (let i = 0; i < prev.length; i++) {
-    if (Boolean(next[i].owner) !== Boolean(prev[i].owner)) return false;
-    if (normUser(next[i].text) !== normUser(prev[i].text)) return false;
+  const expected = normAssistant(prevReply), got = normAssistant(next.at(-2).text);
+  if (!expected || got !== expected) return false;
+
+  // Fast path: uncompacted exact prefix extension.
+  if (next.length === prev.length + 2) {
+    for (let i = 0; i < prev.length; i++) {
+      if (!sameMessage(next[i], prev[i])) return false;
+    }
+    return true;
   }
-  const expected = normAssistant(prevReply), got = normAssistant(next[prev.length].text);
-  return Boolean(expected) && got === expected;
+
+  // Compaction path: `ModelTurn.shortened` triggers when history > 60 and keeps the
+  // trailing ~38-40 messages (optionally prefixed with `[request, {"do":"look"}]`).
+  // The live bridge session already holds the full prefix in KV cache, so continuing
+  // with only the new delta turn preserves 100% automatic prefix caching.
+  if (prev.length >= 59 && next.length < prev.length + 2 && next.length >= 22) {
+    const body = next.slice(0, -2);
+    // Check optional pinned `[request, {"do":"look"}]` header.
+    let tailStart = 0;
+    if (body.length >= 20 && body[0].owner && !body[1].owner && normAssistant(body[1].text) === '{"do":"look"}') {
+      const keptReq = prev.some(m => m.owner && normUser(m.text) === normUser(body[0].text));
+      if (keptReq) tailStart = 2;
+    }
+    const keptTail = body.slice(tailStart);
+    if (keptTail.length >= 18 && keptTail.length <= prev.length) {
+      const prevTail = prev.slice(prev.length - keptTail.length);
+      for (let i = 0; i < keptTail.length; i++) {
+        if (!sameMessage(keptTail[i], prevTail[i])) return false;
+      }
+      return true;
+    }
+  }
+  return false;
 }
 export function reason(words) {
   const text = String(words).toLowerCase();

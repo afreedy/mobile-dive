@@ -2,10 +2,10 @@
 // Its tools are off, and anything it still asks permission for is refused.
 import { execFileSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { ending, flat, isContinuation, stripImages, waitDrain } from './claude.mjs';
+import { ending, flat, imageBase64, isContinuation, stripImages, waitDrain } from './claude.mjs';
 
 const off = ['shell_tool', 'unified_exec', 'apps', 'plugins', 'hooks', 'multi_agent', 'browser_use', 'browser_use_external', 'computer_use', 'in_app_browser',
   'image_generation', 'memories', 'goals', 'tool_suggest', 'workspace_dependencies', 'skill_mcp_dependency_install', 'code_mode_host', 'shell_snapshot', 'view_image', 'sleep_tool', 'model_catalog_in_context'];
@@ -18,6 +18,15 @@ export function servers(home) {
   let text = '';
   try { text = readFileSync(join(home, 'config.toml'), 'utf8'); } catch {}
   return [...new Set([...text.matchAll(/^\s*\[mcp_servers\.("[^"\n]+"|[\w-]+)/gm)].map(m => m[1]))];
+}
+
+/** Codex's own list of models, without the tools it hands each of them: running code, other agents, messages to its owner. */
+export function lean(home) {
+  try {
+    const { models } = JSON.parse(readFileSync(join(home, 'models_cache.json'), 'utf8'));
+    if (!Array.isArray(models) || !models.length) return null;
+    return JSON.stringify({ models: models.map(m => ({ ...m, tool_mode: null, multi_agent_version: null, experimental_supported_tools: [], apply_patch_tool_type: null, supports_search_tool: false })) });
+  } catch { return null; }
 }
 
 const inApp = 'Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
@@ -52,19 +61,29 @@ export class Codex {
   next = 1; waiting = new Map(); turns = new Map(); spares = []; sessions = new Map(); closed = false;
   /** `home` is the folder of another account. Without it, the usual one. */
   constructor({ command = process.env.CODEX_BIN, home, find = newest } = {}) { this.command = command; this.account = home; this.find = find; }
+  get folder() { return this.account ?? process.env.CODEX_HOME ?? join(homedir(), '.codex'); }
 
   start() {
     if (this.child) return this.up;
     const using = this.using = this.command ? { command: this.command } : this.find();
     const args = ['app-server', ...off.flatMap(name => ['-c', `features.${name}=false`]), ...quiet.flatMap(name => ['-c', `${name}=false`]), '-c', 'web_search="disabled"',
-      ...servers(this.account ?? process.env.CODEX_HOME ?? join(homedir(), '.codex')).flatMap(name => ['-c', `mcp_servers.${name}.enabled=false`]), '-c', 'project_doc_max_bytes=0'];
-    const child = this.child = spawn(using.command, args, { cwd: this.home ??= mkdtempSync(join(tmpdir(), 'mobile-dive-codex-')), env: this.account ? { ...process.env, CODEX_HOME: this.account } : process.env, stdio: ['pipe', 'pipe', 'ignore'] });
+      ...servers(this.folder).flatMap(name => ['-c', `mcp_servers.${name}.enabled=false`]), '-c', 'project_doc_max_bytes=0'];
+    this.home ??= mkdtempSync(join(tmpdir(), 'mobile-dive-codex-'));
+    const models = this.models = this.full ? null : lean(this.folder);
+    if (models) {
+      const file = join(this.home, 'models.json');
+      writeFileSync(file, models);
+      args.push('-c', `model_catalog_json=${JSON.stringify(file)}`);
+    }
+    const child = this.child = spawn(using.command, args, { cwd: this.home, env: this.account ? { ...process.env, CODEX_HOME: this.account } : process.env, stdio: ['pipe', 'pipe', 'ignore'] });
     const gone = () => { if (this.child === child) this.forget(); };
     child.on('error', gone); child.on('exit', gone); child.stdin.on('error', () => {});
     createInterface({ input: child.stdout }).on('line', line => { try { this.hear(JSON.parse(line)); } catch {} });
     this.up = this.call('initialize', { clientInfo: { name: 'mobile_dive', title: 'Kestrel', version: '1' }, capabilities: null }).then(() => this.write({ method: 'initialized' }), error => {
       // An update may turn down a setting above. The next newest takes its place until there is another update.
-      if (this.closed || !using.stamp) throw error;
+      if (this.closed) throw error;
+      if (models) { this.full = true; return this.start(); }
+      if (!using.stamp) throw error;
       refused.add(using.stamp);
       return this.start();
     });
@@ -78,9 +97,12 @@ export class Codex {
     for (const turn of this.turns.values()) turn.end(new Error('service'));
     this.waiting.clear(); this.turns.clear();
   }
-  /** Moves on to an updated Codex, unless this one is in the middle of something. */
+  /** Moves on to an updated Codex or list of models, unless this one is in the middle of something. */
   renew() {
-    if (this.command || !this.child || this.turns.size || this.waiting.size || this.find().stamp === this.using.stamp) return;
+    if (!this.child || this.turns.size || this.waiting.size) return;
+    const updated = !this.command && this.find().stamp !== this.using.stamp;
+    if (!updated && (this.full || lean(this.folder) === this.models)) return;
+    if (updated) this.full = false;
     const old = this.child;
     this.forget();
     old.kill();
@@ -175,9 +197,13 @@ export class Codex {
     }
   }
   async choices() {
+    // Asked of one with nothing changed: the list above is a copy, and only this brings it up to date.
+    const plain = new Codex({ command: this.command, home: this.account, find: this.find });
+    plain.full = true;
+    let data;
+    try { await plain.start(); ({ data } = await plain.call('model/list', {})); } finally { plain.close(); }
     this.renew();
-    await this.start();
-    return (await this.call('model/list', {})).data.filter(m => m.inputModalities.includes('image'))
+    return data.filter(m => m.inputModalities.includes('image'))
       .map(m => ({ id: m.model, name: m.displayName ?? m.model, efforts: (m.supportedReasoningEfforts ?? []).map(e => e.reasoningEffort) }));
   }
   async *plan({ rules, messages, model, effort, session }, signal) {
@@ -231,7 +257,8 @@ export class Codex {
         const last = messages.at(-1);
         const text = reuse ? last.text : flat(messages.slice(0, -1)) + last.text;
         const input = [{ type: 'text', text, text_elements: [] }];
-        if (last.image) input.push({ type: 'image', url: 'data:image/jpeg;base64,' + last.image });
+        const imageData = imageBase64(last.image);
+        if (imageData) input.push({ type: 'image', url: 'data:image/jpeg;base64,' + imageData });
         await this.call('turn/start', { threadId, input, ...(effort ? { effort } : {}) });
         while (true) {
           while (queue.length) { yielded = true; yield queue.shift(); }

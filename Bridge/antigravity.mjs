@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { agyEnv } from './accounts.mjs';
-import { ending, flat, isContinuation, reason, stripImages, waitDrain } from './claude.mjs';
+import { ending, flat, imageBase64, isContinuation, reason, stripImages, waitDrain } from './claude.mjs';
 
 const levels = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 // An agent of its own takes the place of the coding one, with its tools, skills, rules and servers.
@@ -192,7 +192,8 @@ export class Antigravity {
       let saved = false, retryFresh = false, finished = false;
       try {
         const last = messages.at(-1), prompt = [];
-        if (last.image) prompt.push({ type: 'image', data: last.image, mimeType: 'image/jpeg' });
+        const imageData = imageBase64(last.image);
+        if (imageData) prompt.push({ type: 'image', data: imageData, mimeType: 'image/jpeg' });
         prompt.push({ type: 'text', text: reuse ? last.text : flat(messages.slice(0, -1)) + last.text });
         this.call('session/prompt', { sessionId: id, prompt }).then(({ stopReason }) => { finished = true; settle(stopReason === 'end_turn'); turn.end(stopReason === 'end_turn' ? null : new Error('service')); }, error => { finished = true; turn.end(error); });
         while (true) {

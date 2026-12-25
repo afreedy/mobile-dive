@@ -173,6 +173,20 @@ struct ModelTurn: Sendable {
     var rules: String
     var messages: [Message]
     var session: String? = nil
+
+    /// Prefix-cache-friendly compaction: preserves byte-identical history until the
+    /// high-water mark (`> 60`), then drops an even-aligned block of old turns so
+    /// the subsequent ~10 turns enjoy uninterrupted prefix cache hits without
+    /// churning the prefix on every turn. Always keeps the active request at index 0.
+    static func shortened(_ all: [Message], keeping request: Message?) -> [Message] {
+        guard all.count > 60 else { return all }
+        var rest = Array(all.suffix(40))
+        while let first = rest.first, !first.owner { rest.removeFirst() }
+        // Keep an even pair alignment so assistant/user cache breakpoints stay stable.
+        if rest.count % 2 == 1, rest.count > 2 { rest.removeFirst(); while let first = rest.first, !first.owner { rest.removeFirst() } }
+        guard let request, !rest.contains(request) else { return rest }
+        return [request, Message(owner: false, #"{"do":"look"}"#)] + rest
+    }
 }
 
 struct ProviderFault: Error, Equatable {
@@ -207,14 +221,18 @@ enum ProviderWire {
             body = fields
         case .claude:
             path = "/messages"
+            // Two rolling ephemeral breakpoints: one on the prior assistant turn (always
+            // byte-identical to the previous call's cached prefix) and one on the newest
+            // completed assistant turn, maximizing automatic prefix cache hits across turns.
             let cacheAt = turn.messages.count >= 2 ? turn.messages.count - 2 : -1
+            let prevCacheAt = turn.messages.count >= 4 ? turn.messages.count - 4 : -1
             var fields: [String: Any] = ["model": setup.model, "stream": true, "max_tokens": 4096,
                                          "system": [["type": "text", "text": turn.rules, "cache_control": ["type": "ephemeral"]] as [String: Any]],
                                          "messages": turn.messages.enumerated().map { index, message -> [String: Any] in
                 var content = [[String: Any]]()
                 if let image = message.image { content.append(["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": image.base64EncodedString()]]) }
                 var textPart: [String: Any] = ["type": "text", "text": message.text]
-                if index == cacheAt { textPart["cache_control"] = ["type": "ephemeral"] }
+                if index == cacheAt || index == prevCacheAt { textPart["cache_control"] = ["type": "ephemeral"] }
                 content.append(textPart)
                 return ["role": message.owner ? "user" : "assistant", "content": content]
             }]
@@ -234,6 +252,7 @@ enum ProviderWire {
             let lowerModel = setup.model.lowercased()
             let anthropicCache = kind == .openRouter && (lowerModel.contains("anthropic/") || lowerModel.contains("claude"))
             let cacheAt = anthropicCache && turn.messages.count >= 2 ? turn.messages.count - 2 : -1
+            let prevCacheAt = anthropicCache && turn.messages.count >= 4 ? turn.messages.count - 4 : -1
             let systemMsg: [String: Any] = anthropicCache
                 ? ["role": "system", "content": [["type": "text", "text": turn.rules, "cache_control": ["type": "ephemeral"]] as [String: Any]]]
                 : ["role": "system", "content": turn.rules]
@@ -241,10 +260,10 @@ enum ProviderWire {
                 let role = message.owner ? "user" : "assistant"
                 if let image = message.image {
                     var textPart: [String: Any] = ["type": "text", "text": message.text]
-                    if index == cacheAt { textPart["cache_control"] = ["type": "ephemeral"] }
+                    if index == cacheAt || index == prevCacheAt { textPart["cache_control"] = ["type": "ephemeral"] }
                     return ["role": "user", "content": [textPart, ["type": "image_url", "image_url": ["url": picture(image)]]] as [[String: Any]]]
                 }
-                if index == cacheAt {
+                if index == cacheAt || index == prevCacheAt {
                     return ["role": role, "content": [["type": "text", "text": message.text, "cache_control": ["type": "ephemeral"]] as [String: Any]]]
                 }
                 return ["role": role, "content": message.text]
@@ -256,7 +275,8 @@ enum ProviderWire {
         var request = try address(kind, setup, key: key, path)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        // Deterministic sorted JSON keys preserve byte-identical automatic prefix caching.
+        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         return request
     }
     /// The models a key can use.

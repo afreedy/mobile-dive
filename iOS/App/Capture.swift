@@ -22,6 +22,7 @@ enum CaptureStep: String {
 }
 
 #if !targetEnvironment(simulator)
+import Accelerate
 import CoreImage
 import ImageIO
 @preconcurrency import ScreenCaptureKit
@@ -71,8 +72,194 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     private var newest: (CVPixelBuffer, Shape)?
     private var notifyScheduled = false
     private var nextNotify = 0.0
-    private let renderer = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
+    private var minNotifyGap = 1.0 / 15.0
+    private var lastAccepted = 0.0
+    private var frameWaiters = [(id: UInt64, after: Double, cont: CheckedContinuation<Bool, Never>)]()
+    private var nextWaiterID: UInt64 = 1
+    /// Only instantiated for foldable devices that require arbitrary crop/rotation.
+    private lazy var renderer = CIContext(options: [.useSoftwareRenderer: true, .cacheIntermediates: false])
     private let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    private static let bgraBitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+    private static let argbBitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue)
+    private static let yuvToArgbVideoInfo: vImage_YpCbCrToARGB = {
+        var info = vImage_YpCbCrToARGB()
+        var range = vImage_YpCbCrPixelRange(Yp_bias: 16, CbCr_bias: 128, YpRangeMax: 235, CbCrRangeMax: 240, YpMax: 235, YpMin: 16, CbCrMax: 240, CbCrMin: 16)
+        vImageConvert_YpCbCrToARGB_GenerateConversion(kvImage_YpCbCrToARGBMatrix_ITU_R_709_2, &range, &info, kvImage420Yp8_CbCr8, kvImageARGB8888, vImage_Flags(kvImageNoFlags))
+        return info
+    }()
+    private static let yuvToArgbFullInfo: vImage_YpCbCrToARGB = {
+        var info = vImage_YpCbCrToARGB()
+        var range = vImage_YpCbCrPixelRange(Yp_bias: 0, CbCr_bias: 128, YpRangeMax: 255, CbCrRangeMax: 255, YpMax: 255, YpMin: 0, CbCrMax: 255, CbCrMin: 0)
+        vImageConvert_YpCbCrToARGB_GenerateConversion(kvImage_YpCbCrToARGBMatrix_ITU_R_709_2, &range, &info, kvImage420Yp8_CbCr8, kvImageARGB8888, vImage_Flags(kvImageNoFlags))
+        return info
+    }()
+
+    func setMinNotifyGap(_ gap: Double) {
+        lock.withLock { minNotifyGap = max(1.0 / 30.0, gap) }
+    }
+
+    /// Event-driven wait for a screen frame strictly newer than `timestamp`.
+    func waitForFrame(after timestamp: Double, timeout: Double) async -> Bool {
+        if lock.withLock({ sink == nil }) { return false }
+        if lock.withLock({ videoAt > timestamp }) { return true }
+        guard timeout > 0 else { return false }
+        return await withCheckedContinuation { cont in
+            let registered: (result: Bool?, id: UInt64) = lock.withLock {
+                guard sink != nil else { return (false, 0) }
+                if videoAt > timestamp { return (true, 0) }
+                let id = nextWaiterID
+                nextWaiterID &+= 1
+                frameWaiters.append((id, timestamp, cont))
+                return (nil, id)
+            }
+            if let result = registered.result { cont.resume(returning: result); return }
+            let waiterID = registered.id
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(timeout))
+                guard let self else { return }
+                let expired: CheckedContinuation<Bool, Never>? = self.lock.withLock {
+                    guard let idx = self.frameWaiters.firstIndex(where: { $0.id == waiterID }) else { return nil }
+                    return self.frameWaiters.remove(at: idx).cont
+                }
+                if let expired {
+                    let ok = self.lock.withLock { self.sink != nil && self.videoAt > timestamp }
+                    expired.resume(returning: ok)
+                }
+            }
+        }
+    }
+
+    private func wakeFrameWaiters(at timestamp: Double, live: Bool) {
+        let ready: [CheckedContinuation<Bool, Never>] = lock.withLock {
+            guard !frameWaiters.isEmpty else { return [] }
+            if !live {
+                let all = frameWaiters.map { $0.cont }
+                frameWaiters.removeAll(keepingCapacity: true)
+                return all
+            }
+            var woke = [CheckedContinuation<Bool, Never>]()
+            var kept = [(id: UInt64, after: Double, cont: CheckedContinuation<Bool, Never>)]()
+            for entry in frameWaiters {
+                if timestamp > entry.after { woke.append(entry.cont) } else { kept.append(entry) }
+            }
+            frameWaiters = kept
+            return woke
+        }
+        for waiter in ready { waiter.resume(returning: live) }
+    }
+
+    /// Zero-CIContext Accelerate/vImage conversion from BGRA or 420v/420f YCbCr CVPixelBuffer
+    /// to CGImage. Works reliably in the background without GPU access and is 5-15x faster than software CIContext.
+    private func renderFast(_ pixels: CVPixelBuffer) -> CGImage? {
+        let formatType = CVPixelBufferGetPixelFormatType(pixels)
+        let isBGRA = formatType == kCVPixelFormatType_32BGRA
+        let is420v = formatType == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let is420f = formatType == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        guard isBGRA || is420v || is420f,
+              CVPixelBufferLockBaseAddress(pixels, .readOnly) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(pixels, .readOnly) }
+
+        let width = CVPixelBufferGetWidth(pixels)
+        let height = CVPixelBufferGetHeight(pixels)
+        guard width > 0, height > 0 else { return nil }
+        let ratio = min(1.0, 1536.0 / Double(height))
+        let dstW = ratio < 1.0 ? max(2, Int((Double(width) * ratio).rounded())) : width
+        let dstH = ratio < 1.0 ? max(2, Int((Double(height) * ratio).rounded())) : height
+        let dstRowBytes = dstW * 4
+        let byteCount = dstRowBytes * dstH
+
+        if isBGRA {
+            guard let base = CVPixelBufferGetBaseAddress(pixels) else { return nil }
+            let rowBytes = CVPixelBufferGetBytesPerRow(pixels)
+            guard rowBytes >= width * 4 else { return nil }
+
+            if dstW == width && dstH == height {
+                var copied = Data(count: byteCount)
+                copied.withUnsafeMutableBytes { outRaw in
+                    guard let dst = outRaw.baseAddress else { return }
+                    if rowBytes == dstRowBytes {
+                        memcpy(dst, base, byteCount)
+                    } else {
+                        for row in 0..<height {
+                            memcpy(dst + row * dstRowBytes, base + row * rowBytes, dstRowBytes)
+                        }
+                    }
+                }
+                guard let provider = CGDataProvider(data: copied as CFData) else { return nil }
+                return CGImage(
+                    width: dstW, height: dstH,
+                    bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: dstRowBytes,
+                    space: space, bitmapInfo: Self.bgraBitmapInfo,
+                    provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+                )
+            }
+
+            var src = vImage_Buffer(data: base, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: rowBytes)
+            var scaledData = Data(count: byteCount)
+            let err: vImage_Error = scaledData.withUnsafeMutableBytes { outRaw in
+                guard let dstPtr = outRaw.baseAddress else { return kvImageMemoryAllocationError }
+                var dst = vImage_Buffer(data: dstPtr, height: vImagePixelCount(dstH), width: vImagePixelCount(dstW), rowBytes: dstRowBytes)
+                return vImageScale_ARGB8888(&src, &dst, nil, vImage_Flags(kvImageNoFlags))
+            }
+            guard err == kvImageNoError, let provider = CGDataProvider(data: scaledData as CFData) else { return nil }
+            return CGImage(
+                width: dstW, height: dstH,
+                bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: dstRowBytes,
+                space: space, bitmapInfo: Self.bgraBitmapInfo,
+                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+            )
+        }
+
+        // Biplanar YCbCr 4:2:0 (420v / 420f) -> ARGB8888 via NEON-accelerated vImage.
+        guard CVPixelBufferGetPlaneCount(pixels) >= 2,
+              let yBase = CVPixelBufferGetBaseAddressOfPlane(pixels, 0),
+              let cbCrBase = CVPixelBufferGetBaseAddressOfPlane(pixels, 1) else { return nil }
+        var srcYp = vImage_Buffer(
+            data: yBase,
+            height: vImagePixelCount(CVPixelBufferGetHeightOfPlane(pixels, 0)),
+            width: vImagePixelCount(CVPixelBufferGetWidthOfPlane(pixels, 0)),
+            rowBytes: CVPixelBufferGetBytesPerRowOfPlane(pixels, 0)
+        )
+        var srcCbCr = vImage_Buffer(
+            data: cbCrBase,
+            height: vImagePixelCount(CVPixelBufferGetHeightOfPlane(pixels, 1)),
+            width: vImagePixelCount(CVPixelBufferGetWidthOfPlane(pixels, 1)),
+            rowBytes: CVPixelBufferGetBytesPerRowOfPlane(pixels, 1)
+        )
+        var convInfo = is420f ? Self.yuvToArgbFullInfo : Self.yuvToArgbVideoInfo
+        let fullRowBytes = width * 4
+        var fullData = Data(count: fullRowBytes * height)
+        let convErr: vImage_Error = fullData.withUnsafeMutableBytes { outRaw in
+            guard let dstPtr = outRaw.baseAddress else { return kvImageMemoryAllocationError }
+            var dst = vImage_Buffer(data: dstPtr, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: fullRowBytes)
+            return vImageConvert_420Yp8_CbCr8ToARGB8888(&srcYp, &srcCbCr, &dst, &convInfo, nil, 255, vImage_Flags(kvImageNoFlags))
+        }
+        guard convErr == kvImageNoError else { return nil }
+
+        let finalData: Data
+        if dstW == width && dstH == height {
+            finalData = fullData
+        } else {
+            var scaled = Data(count: byteCount)
+            let scaleErr: vImage_Error = fullData.withUnsafeMutableBytes { srcRaw in
+                scaled.withUnsafeMutableBytes { dstRaw in
+                    guard let sPtr = srcRaw.baseAddress, let dPtr = dstRaw.baseAddress else { return kvImageMemoryAllocationError }
+                    var srcBuf = vImage_Buffer(data: sPtr, height: vImagePixelCount(height), width: vImagePixelCount(width), rowBytes: fullRowBytes)
+                    var dstBuf = vImage_Buffer(data: dPtr, height: vImagePixelCount(dstH), width: vImagePixelCount(dstW), rowBytes: dstRowBytes)
+                    return vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageNoFlags))
+                }
+            }
+            guard scaleErr == kvImageNoError else { return nil }
+            finalData = scaled
+        }
+        guard let provider = CGDataProvider(data: finalData as CFData) else { return nil }
+        return CGImage(
+            width: dstW, height: dstH,
+            bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: dstRowBytes,
+            space: space, bitmapInfo: Self.argbBitmapInfo,
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        )
+    }
 
     init(pose: ScreenPose?, pcm: @escaping (Data) -> Void, fail: @escaping (String?, String?) -> Void) {
         shown = pose
@@ -121,20 +308,27 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
                     return frame.rendered
                 }
             }
-            // A software CIContext works after a switch to another app, where the
-            // system may revoke GPU access. The stream normally scales at source.
-            let image = CIImage(cvPixelBuffer: pixels)
-            let scaled: CIImage
-            if let activePose, activePose.folds {
-                scaled = screen(image, frame.shape, pose: activePose)
+            // Prefer Accelerate/vImage directly on BGRA buffers (background-safe,
+            // zero GPU, ~10x faster than software CIContext). Foldables fall back
+            // to CoreImage for dynamic black-bar cropping and rotation.
+            let output: CGImage
+            if activePose?.folds != true, let fastImage = renderFast(pixels) {
+                output = fastImage
             } else {
-                let ratio = min(1, 1536 / image.extent.height)
-                scaled = ratio < 1 ? image.transformed(by: CGAffineTransform(scaleX: ratio, y: ratio)) : image
-            }
-            guard let output = renderer.createCGImage(scaled, from: scaled.extent.integral,
-                                                       format: .RGBA8, colorSpace: space) else {
-                finish("Couldn’t read the screen. Stop sharing and try again.")
-                return nil
+                let image = CIImage(cvPixelBuffer: pixels)
+                let scaled: CIImage
+                if let activePose, activePose.folds {
+                    scaled = screen(image, frame.shape, pose: activePose)
+                } else {
+                    let ratio = min(1, 1536 / image.extent.height)
+                    scaled = ratio < 1 ? image.transformed(by: CGAffineTransform(scaleX: ratio, y: ratio)) : image
+                }
+                guard let rendered = renderer.createCGImage(scaled, from: scaled.extent.integral,
+                                                            format: .RGBA8, colorSpace: space) else {
+                    finish("Couldn’t read the screen. Stop sharing and try again.")
+                    return nil
+                }
+                output = rendered
             }
             return lock.withLock {
                 guard sink != nil, current != nil else { return nil }
@@ -181,8 +375,8 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     }
 
     @discardableResult func invalidate() -> Bool {
-        lock.withLock {
-            guard sink != nil else { return false }
+        let (did, waiters): (Bool, [CheckedContinuation<Bool, Never>]) = lock.withLock {
+            guard sink != nil else { return (false, []) }
             sink = nil
             changed = nil
             firstTracks?.finish()
@@ -191,8 +385,12 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             videoAt = 0
             audioAt = 0
             peak = 0
-            return true
+            let pending = frameWaiters.map { $0.cont }
+            frameWaiters.removeAll()
+            return (true, pending)
         }
+        for waiter in waiters { waiter.resume(returning: false) }
+        return did
     }
     private func finish(_ reason: String?, diagnostic: String? = nil) {
         if invalidate() { fail(reason, diagnostic) }
@@ -263,6 +461,10 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             }
         }
         let t = now
+        let (gap, hasWaiters): (Double, Bool) = lock.withLock { (minNotifyGap, !frameWaiters.isEmpty) }
+        // Dynamic frame-rate pacing: drop excess intermediate frames immediately when
+        // idle or thermally constrained, while always retaining the latest frame and
+        // scheduling a trailing notify so the resting frame of an animation is never lost.
         let frame = Frame(pixels: pixels, shape: shape)
         let change = lock.withLock { () -> (@Sendable () -> Void)? in
             guard sink != nil else { return nil }
@@ -271,20 +473,24 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             if audioAt > 0 { firstTracks?.yield(()) }
             return changed
         }
+        if hasWaiters { wakeFrameWaiters(at: t, live: true) }
         guard let change else { return }
         if t >= nextNotify {
-            nextNotify = t + 1.0 / 15
+            lastAccepted = t
+            nextNotify = t + gap
             change()
         } else if !notifyScheduled {
             notifyScheduled = true
-            videoQueue.asyncAfter(deadline: .now() + (nextNotify - t)) { [weak self] in
+            let delay = max(0.005, nextNotify - t)
+            videoQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self else { return }
                 self.notifyScheduled = false
-                self.nextNotify = self.now + 1.0 / 15
-                let trailing = self.lock.withLock { () -> (@Sendable () -> Void)? in
-                    guard self.sink != nil, self.current != nil else { return nil }
-                    return self.changed
+                let (trailing, nextGap): ((@Sendable () -> Void)?, Double) = self.lock.withLock {
+                    guard self.sink != nil, self.current != nil else { return (nil, self.minNotifyGap) }
+                    return (self.changed, self.minNotifyGap)
                 }
+                self.lastAccepted = self.now
+                self.nextNotify = self.lastAccepted + nextGap
                 trailing?()
             }
         }
@@ -355,6 +561,9 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     var lastAudioAt: TimeInterval { media?.lastAudioAt ?? 0 }
     var level: Float { media?.level ?? 0 }
     func watch(_ change: @escaping @Sendable () -> Void) { media?.watch(change) }
+    func waitForFrame(after timestamp: TimeInterval, timeout: TimeInterval) async -> Bool {
+        await media?.waitForFrame(after: timestamp, timeout: timeout) ?? false
+    }
     var size: CGSize {
         guard let image = latestFrame else { return .zero }
         return CGSize(width: image.width, height: image.height)
@@ -367,10 +576,51 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     private var observing = false
     private var media: PhoneMedia?
     private var capture: SCStream?
+    private var streamConfig: SCStreamConfiguration?
+    private var captureActive = true
+    private var appliedInterval = 0.0
+    private var idleRelaxTask: Task<Void, Never>?
+    private var thermalToken: UUID?
     private var notices = [NSObjectProtocol]()
     private var watchdog: Task<Void, Never>?
     private var cleanup: Task<Void, Never>?
     private static weak var audioOwner: PhoneCapture?
+
+    /// Dynamically adjusts ScreenCaptureKit `minimumFrameInterval` between
+    /// active execution/settle rates and low-power idle listening rates,
+    /// respecting the current `ThermalEnvelope`.
+    func setCaptureActive(_ active: Bool) {
+        if active {
+            idleRelaxTask?.cancel()
+            idleRelaxTask = nil
+            captureActive = true
+            applyPacing()
+        } else {
+            guard captureActive || idleRelaxTask == nil else { return }
+            idleRelaxTask?.cancel()
+            idleRelaxTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard let self, !Task.isCancelled, self.stage == .live else { return }
+                self.captureActive = false
+                self.applyPacing()
+            }
+        }
+    }
+
+    private func applyPacing() {
+        guard stage == .starting || stage == .live else { return }
+        let policy = ThermalEnvelope.shared.policy
+        let target = captureActive ? policy.activeFrameInterval : policy.idleFrameInterval
+        guard abs(target - appliedInterval) > 0.004 else { return }
+        appliedInterval = target
+        media?.setMinNotifyGap(target)
+        #if os(macOS) || targetEnvironment(macCatalyst)
+        if let stream = capture, let config = streamConfig {
+            config.minimumFrameInterval = CMTime(seconds: target, preferredTimescale: 600)
+            Task { try? await stream.updateConfiguration(config) }
+        }
+        #endif
+    }
 
     /// Set for a phone with two screens. Others stay as they are.
     private(set) var pose: ScreenPose?
@@ -495,11 +745,43 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         await start(filter)
     }
 
+    /// Without HFP, which would put headphones into phone call sound for every app.
+    private static let loud: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
+    /// Where the sound goes, and whether it had to be moved. For the report.
+    var onOutput: ((String) -> Void)?
+    private var moves = 0
+
+    /// Sharing the microphone moves all sound to the earpiece, as in a phone
+    /// call. Only a session that may record can ask for the speaker instead.
+    /// Headphones and other outputs stay as they are.
+    private func leaveEarpiece(_ moment: String) {
+        guard stage == .starting || stage == .live, !systemSpeech, Self.audioOwner === self else { return }
+        let session = AVAudioSession.sharedInstance()
+        func output() -> String { session.currentRoute.outputs.map(\.portType.rawValue).joined(separator: "+") }
+        let before = output()
+        guard session.currentRoute.outputs.contains(where: { $0.portType == .builtInReceiver }) else {
+            onOutput?("\(moment): \(before)")
+            return
+        }
+        // Two sides that both insist would go on for ever.
+        guard moves < 8 else { return }
+        moves += 1
+        var refused = ""
+        do {
+            if session.category != .playAndRecord { try session.setCategory(.playAndRecord, mode: .default, options: Self.loud) }
+            try session.setActive(true)
+            try session.overrideOutputAudioPort(.speaker)
+        } catch {
+            refused = " (\((error as NSError).code))"
+            if session.category != .playAndRecord { try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers]) }
+        }
+        onOutput?("\(moment): \(before) to \(output())\(refused)")
+    }
+
     private func configureAudio(_ step: inout CaptureStep) throws {
         guard Self.audioOwner !== self else { return }
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .default,
-                                options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothHFP])
+        try session.setCategory(.playAndRecord, mode: .default, options: Self.loud)
         step = .activate
         do {
             try session.setActive(true)
@@ -523,6 +805,15 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
             observeInterruptions()
             let config = SCStreamConfiguration()
             config.capturesAudio = false
+            config.captureDynamicRange = .SDR
+            let initialInterval = ThermalEnvelope.shared.policy.activeFrameInterval
+            #if os(macOS) || targetEnvironment(macCatalyst)
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.queueDepth = 2
+            config.minimumFrameInterval = CMTime(seconds: initialInterval, preferredTimescale: 600)
+            #endif
+            appliedInterval = initialInterval
+            captureActive = true
             let points = filter.contentRect.size
             if pose?.folds == true || points.width >= points.height {
                 content = "\(Int(points.width.rounded()))x\(Int(points.height.rounded())) at \(filter.pointPixelScale)x"
@@ -543,9 +834,14 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
                     self.end(message)
                 }
             }
+            output.setMinNotifyGap(initialInterval)
             let stream = SCStream(filter: filter, configuration: config, delegate: output)
             media = output
             capture = stream
+            streamConfig = config
+            thermalToken = ThermalEnvelope.shared.observe { [weak self] _ in
+                Task { @MainActor in self?.applyPacing() }
+            }
             step = .microphone
             try stream.addStreamOutput(output, type: .microphone, sampleHandlerQueue: output.audioQueue)
             step = .screen
@@ -595,6 +891,8 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
                 try Task.checkCancellation()
                 guard stage == .starting, UIApplication.shared.isProtectedDataAvailable else { end(nil); return }
                 guard latestFrame != nil, lastAudioAt > 0 else { continue }
+                // Before the voice gets its player, which a new output may stop.
+                leaveEarpiece("start")
                 stage = .live
                 onReady?()
                 return
@@ -616,6 +914,10 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
 
     private func observeInterruptions() {
         let center = NotificationCenter.default
+        notices.append(center.addObserver(forName: AVAudioSession.routeChangeNotification,
+                                           object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in if self?.stage == .live { self?.leaveEarpiece("change") } }
+        })
         notices.append(center.addObserver(forName: AVAudioSession.didBecomeInactiveNotification,
                                            object: nil, queue: .main) { [weak self] _ in
             // The watchdog keeps trying. A phone call can last, so it gives up.
@@ -645,9 +947,17 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
         onApproval = nil
         onEnd = nil
         onReady = nil
+        onOutput = nil
         lastFrame = media?.note
         media?.invalidate()
         media = nil
+        idleRelaxTask?.cancel()
+        idleRelaxTask = nil
+        if let token = thermalToken {
+            ThermalEnvelope.shared.removeObserver(token)
+            thermalToken = nil
+        }
+        streamConfig = nil
         watchdog?.cancel()
         watchdog = nil
         for notice in notices { NotificationCenter.default.removeObserver(notice) }
@@ -679,6 +989,7 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     var onApproval: (() throws -> Void)?
     let failure: (CaptureStep, Int)? = nil
     let systemSpeech = false
+    var onOutput: ((String) -> Void)?
     func prepareControlPlayback(_ startPlayer: () -> Bool) -> Bool { false }
     func startApprovedCapture() async {}
     var onReady: (() -> Void)?
@@ -694,6 +1005,8 @@ private final class PhoneMedia: NSObject, SCStreamOutput, SCStreamDelegate, @unc
     init(pose: ScreenPose? = nil, pcm: @escaping (Data) -> Void) { super.init() }
     func follow(_ pose: ScreenPose) {}
     func watch(_ change: @escaping @Sendable () -> Void) {}
+    func waitForFrame(after timestamp: TimeInterval, timeout: TimeInterval) async -> Bool { false }
+    func setCaptureActive(_ active: Bool) {}
     func present() { onEnd?("Use a physical iPhone to share the screen and microphone.") }
     func stop() async { onReady = nil; onEnd = nil }
 }

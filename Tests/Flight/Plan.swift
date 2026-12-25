@@ -19,7 +19,7 @@ private func refused(_ line: String) -> String? {
 /// A phone with pages that change when the right place is touched.
 @MainActor private final class DrawnPhone: PlanPhone {
     struct Page { var items: [ScreenItem]; var goes: [String: String] = [:]; var slow = 0.0 }
-    var now = 100.0, alive = true, view: UInt64 = 0, changedAt = 99.0
+    var now = 100.0, alive = true, view: UInt64 = 0, epoch: UInt64 = 0, changedAt = 99.0
     var seenAt: Double { now }
     var frame: CGImage?
     var pages = [String: Page](), at = "", sent = [Gesture](), spoken = [String](), describes = true
@@ -70,6 +70,7 @@ private func item(_ words: String, _ y: Double, x: Double = 0.1, w: Double = 0.4
         try signIn()
         try seal()
         ears()
+        thermalAndVoiceGate()
         print("Passed \(checks) planner checks")
     }
 
@@ -169,6 +170,12 @@ private func item(_ words: String, _ y: Double, x: Double = 0.1, w: Double = 0.4
         check((try? PlanStep.read(#"{"do":"confirm","text":"Pay?"}"#)) == nil && !PlanPrompt.rules().contains("confirm"), "nothing waits for a yes")
         p.alive = false
         if case .held = await run(hands, #"{"do":"tap","on":"Maps"}"#) {} else { check(false, "gone") }
+        // Monotonic fencing token drops stale gestures when epoch advances.
+        p = phone(); p.go("Settings"); p.epoch = 5; before = p.sent.count
+        let staleOk = await p.perform(.tap(0.2, 0.3), epoch: 4)
+        check(!staleOk && p.sent.count == before, "stale fencing token rejected")
+        let freshOk = await p.perform(.tap(0.2, 0.3), epoch: 5)
+        check(freshOk && p.sent.count == before + 1, "current fencing token accepted")
     }
 
     static func memory() async throws {
@@ -277,6 +284,9 @@ private func item(_ words: String, _ y: Double, x: Double = 0.1, w: Double = 0.4
         for last in [MacLink.Way.address, .name, .away] {
             let ways = MacLink.order(last: last, away: true)
             check(ways.last?.way == .away && ways.dropLast().allSatisfy { $0.wait < ways.last!.wait } && MacLink.order(last: last, away: false).count == 2, "the Wi-Fi goes first")
+            check((150...250).contains(ways.last!.wait), "Wi-Fi fallback in 150-250 ms")
+            let cell = MacLink.order(last: last, away: true, network: .cellular)
+            check(cell.count == 1 && cell[0].way == .away && cell[0].wait == 0, "5G starts Funnel at 0 ms")
         }
         // Lines from Bridge/seal.mjs, given by the script that runs this.
         if CommandLine.arguments.count > 1 {
@@ -297,6 +307,19 @@ private func item(_ words: String, _ y: Double, x: Double = 0.1, w: Double = 0.4
             check(accounts.use("codex") == nil, "never quietly another account")
             check(try MacSeal.answer(CommandLine.arguments[1], key: key, id: "node", index: 3) == .text("from node"), "the bridge's seal")
             print("ASK " + (try MacSeal.question("plan", ModelTurn(rules: "r", messages: [.init(owner: true, "héllo")]), model: "claude:sonnet", effort: nil, key: key).line), terminator: "")
+            if CommandLine.arguments.count > 2 {
+                let hex = CommandLine.arguments[2]
+                var payload = Data()
+                var idx = hex.startIndex
+                while idx < hex.endIndex {
+                    let next = hex.index(idx, offsetBy: 2)
+                    payload.append(UInt8(hex[idx..<next], radix: 16)!)
+                    idx = next
+                }
+                check(try MacSeal.binaryAnswer(payload, key: key, streamId: 9, seq: 0) == .text("binary node"), "v2 binary answer from node")
+                let bin = try MacSeal.binaryQuestion("plan", ModelTurn(rules: "r", messages: [.init(owner: true, "héllo", image: Data([0xff, 0xd8, 0xff, 0xe0]))]), model: "claude:sonnet", effort: nil, key: key, streamId: 7)
+                print("BINASK " + bin.frame.map { String(format: "%02x", $0) }.joined())
+            }
         }
     }
 
@@ -327,5 +350,92 @@ private func item(_ words: String, _ y: Double, x: Double = 0.1, w: Double = 0.4
         check(EarsEnd.hanging("open settings and tell me") && !EarsEnd.hanging("text me"), "tell me what")
         check(EarsEnd.hanging("turn on") && !EarsEnd.hanging("turn it on") && !EarsEnd.hanging("which version of iOS am I on") && !EarsEnd.hanging("which version of iOS I am on"), "on")
         check(EarsEnd.hanging("open settings and") && !EarsEnd.hanging("open settings"), "open ends")
+        var long = Headway(at: 0)
+        for turn in 1...200 { long.turn(moved: turn % 6 == 0, at: Double(turn) * 3) }
+        check(long.verdict(at: 600) == nil, "a long request that gets somewhere goes on")
+        for turn in 1...5 { long.turn(moved: false, at: 600 + Double(turn)) }
+        check(long.stalled && long.verdict(at: 606) == nil, "it's told to try another way first")
+        for turn in 6...12 { long.turn(moved: false, at: 600 + Double(turn)) }
+        check(long.verdict(at: 640) == nil && long.verdict(at: 661) != nil, "then a minute without any change ends it")
+        long.rested(at: 700)
+        check(long.verdict(at: 701) == nil, "a wait its owner asked for isn't being stuck")
+        var dark = Headway(at: 0)
+        for tick in 0..<200 { dark.blind(at: Double(tick) * 0.08) }
+        check(dark.verdict(at: 16) == nil && dark.verdict(at: 21) != nil, "a black screen for a few seconds is fine")
+        dark.sees()
+        check(dark.verdict(at: 40) == nil, "the picture came back")
+        var runaway = Headway(at: 0)
+        for turn in 0..<Headway.most { runaway.turn(moved: true, at: Double(turn)) }
+        check(runaway.verdict(at: 400) != nil, "a runaway ends")
+        let goal = ModelTurn.Message(owner: true, "The owner says: do all of it")
+        var talk = [goal, .init(owner: false, "plan")]
+        for turn in 0..<100 { talk += [.init(owner: true, "report \(turn)"), .init(owner: false, "plan \(turn)")]; talk = ModelTurn.shortened(talk, keeping: goal) }
+        check(talk.first == goal && talk.count <= 62 && talk.last?.text == "plan 99" && talk.filter { $0 == goal }.count == 1, "a long request keeps its goal")
+        check(zip(talk, talk.dropFirst()).allSatisfy { $0.owner != $1.owner }, "and the turns still alternate")
+        // Semantic endpointing accelerates complete commands and stays event-driven when idle.
+        var sem = EarsEnd()
+        sem.begin(at: 50)
+        check(sem.nextWakeDelay(quiet: 40, written: 40, now: 51) == nil, "zero wakeups during silence")
+        check(EarsEnd.classify("stop") == .immediateCommand && EarsEnd.classify("open maps") == .immediateCommand && EarsEnd.classify("turn on dark mode") == .immediateCommand, "immediate command classification")
+        check(EarsEnd.classify("open") == .incomplete && EarsEnd.classify("search for") == .incomplete, "incomplete clause classification")
+        check(!sem.ends(quiet: 52, now: 52.10, text: "open maps") && sem.ends(quiet: 52, now: 52.18, text: "open maps"), "immediate command finalizes at ~160ms")
+    }
+
+    static func thermalAndVoiceGate() {
+        // 1. Thermal envelope progressively sheds optional compute before OS throttling.
+        let nominal = ThermalEnvelope.Policy.resolve(state: .nominal, lowPower: false)
+        let fair = ThermalEnvelope.Policy.resolve(state: .fair, lowPower: false)
+        let lowPower = ThermalEnvelope.Policy.resolve(state: .nominal, lowPower: true)
+        let serious = ThermalEnvelope.Policy.resolve(state: .serious, lowPower: false)
+        let critical = ThermalEnvelope.Policy.resolve(state: .critical, lowPower: false)
+        check(nominal.activeCaptureFPS > fair.activeCaptureFPS && fair.activeCaptureFPS > serious.activeCaptureFPS && serious.activeCaptureFPS > critical.activeCaptureFPS, "monotonic capture FPS shedding")
+        check(lowPower == fair, "low power mode proactively steps down to fair tier")
+        check(nominal.allowPreemptive && nominal.allowNeuralTTS && !serious.allowPreemptive && !serious.allowNeuralTTS && critical.pauseMetal, "sheds optional compute under serious/critical thermal load")
+
+        // 2. VAD gates silence completely and flushes pre-roll on speech onset.
+        let vad = VoiceActivityGate(preRollFrames: 5, hangoverFrames: 4)
+        let silence = Data(repeating: 0, count: 640)
+        for _ in 0..<25 {
+            let (d, spoke) = vad.process(pcm16: silence)
+            if case .drop = d {} else { check(false, "silence must be gated") }
+            check(!spoke, "silence is not speech")
+        }
+        check(vad.currentStats.gatedFrames == 25 && vad.currentStats.forwardedFrames == 0, "0 ASR frames during silence")
+        var speechSamples = [Int16](repeating: 0, count: 320)
+        for i in 0..<320 { speechSamples[i] = Int16(sin(Double(i) * 0.25) * 6000).littleEndian }
+        let speechPCM = speechSamples.withUnsafeBufferPointer { Data(buffer: $0) }
+        let (onset, spoke) = vad.process(pcm16: speechPCM)
+        if case .flush(let batch) = onset { check(batch.count == 6 && spoke, "flushes 5 pre-roll + onset frame") } else { check(false, "speech onset flushes pre-roll") }
+
+        // 3. AEC suppresses pure speaker echo while letting louder near-end barge-in pass.
+        let aec = EchoCanceller()
+        var ref = [Float](repeating: 0, count: 3200)
+        for i in 0..<ref.count { ref[i] = 0.25 * sin(Float(i) * 0.12) + 0.1 * cos(Float(i) * 0.31) }
+        aec.pushReference(ref, sampleRate: 16_000, at: 100.0)
+        var echoFrame = [Float](repeating: 0, count: 320)
+        for i in 0..<320 { echoFrame[i] = 0.4 * ref[ref.count - 320 - 480 + i] }
+        var lastRes = aec.processMic(&echoFrame, at: 100.05)
+        for step in 0..<4 {
+            var frame = [Float](repeating: 0, count: 320)
+            for i in 0..<320 { frame[i] = 0.4 * ref[ref.count - 320 - 480 + i] }
+            lastRes = aec.processMic(&frame, at: 100.07 + Double(step) * 0.02)
+        }
+        check(lastRes.active && !lastRes.doubleTalk, "pure TTS echo does not trigger barge-in")
+        var bargeFrame = [Float](repeating: 0, count: 320)
+        for i in 0..<320 { bargeFrame[i] = 0.4 * ref[ref.count - 320 - 480 + i] + 0.65 * sin(Float(i) * 0.41) }
+        let bargeRes = aec.processMic(&bargeFrame, at: 100.18)
+        check(bargeRes.active && bargeRes.doubleTalk, "near-end user speech triggers immediate double-talk barge-in")
+
+        // 4. Deterministic sorted JSON serialization preserves byte-identical prefix caching.
+        let t = ModelTurn(rules: "R", messages: [
+            .init(owner: true, "u1"), .init(owner: false, "a1"),
+            .init(owner: true, "u2"), .init(owner: false, "a2"),
+            .init(owner: true, "u3"),
+        ])
+        let r1 = try! ProviderWire.request(.claude, ProviderSetup(.claude), key: "K", t).httpBody!
+        let r2 = try! ProviderWire.request(.claude, ProviderSetup(.claude), key: "K", t).httpBody!
+        check(r1 == r2, "byte-identical JSON request body")
+        let s1 = String(decoding: r1, as: UTF8.self)
+        check(s1.components(separatedBy: "ephemeral").count - 1 == 3, "system + 2 rolling prefix cache breakpoints on Claude")
     }
 }

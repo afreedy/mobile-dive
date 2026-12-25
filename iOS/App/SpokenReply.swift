@@ -49,6 +49,13 @@ import NaturalLanguage
         return !outputs.isEmpty && outputs.allSatisfy { [.headphones, .bluetoothHFP, .bluetoothLE].contains($0) }
     }
 
+    /// Kind and quality of the output, for the report. Never a device's name.
+    private static var output: String {
+        let session = AVAudioSession.sharedInstance()
+        let kinds = session.currentRoute.outputs.map(\.portType.rawValue).joined(separator: "+")
+        return "\(kinds.isEmpty ? "no output" : kinds) at \(Int(session.sampleRate)) Hz"
+    }
+
     /// Called when playback becomes available and again after interruptions.
     func prepare() {
         guard !systemSpeech, SpeechChoice.aloud,
@@ -106,7 +113,8 @@ import NaturalLanguage
                 play(held)
                 held = []
             }
-            if !systemSpeech, let pieces = await BetterVoice.shared.sound(for: words, language: language) {
+            if !systemSpeech, ThermalEnvelope.shared.policy.allowNeuralTTS,
+               let pieces = await BetterVoice.shared.sound(for: words, language: language) {
                 do {
                     for try await piece in pieces {
                         guard !Task.isCancelled else { return }
@@ -134,7 +142,7 @@ import NaturalLanguage
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             voiced = ""
             onSpoken?(String(format: "%.1f s · %@ voice after %d ms · %@ · microphone %@ · %@", now - start - thought, better ? "better" : "basic",
-                             Int(thought * 1000), inEar ? "headphones" : "speaker", open ? "open" : "paused", microphone.listening()))
+                             Int(thought * 1000), Self.output, open ? "open" : "paused", microphone.listening()))
         }
     }
 
@@ -151,6 +159,7 @@ import NaturalLanguage
             player?.stop()
             try? player?.playAudio()
         }
+        microphone.clearReference()
         if synthesizer.isSpeaking {
             // One that is cut off and spoken to again can claim to be
             // speaking for good. Start over with another.
@@ -162,6 +171,9 @@ import NaturalLanguage
         guard let player, let buffer = AVAudioPCMBuffer(pcmFormat: Self.sound, frameCapacity: AVAudioFrameCount(sound.count)) else { return }
         buffer.frameLength = buffer.frameCapacity
         sound.withUnsafeBufferPointer { buffer.floatChannelData![0].update(from: $0.baseAddress!, count: sound.count) }
+        if !Self.inEar {
+            microphone.reference(sound, sampleRate: Self.sound.sampleRate)
+        }
         player.scheduleBuffer(buffer, completionHandler: nil)
         until = max(until, now) + Double(sound.count) / Self.sound.sampleRate
     }

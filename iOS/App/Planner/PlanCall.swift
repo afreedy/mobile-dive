@@ -48,6 +48,8 @@ import Foundation
     var onHeard: ((String) -> Void)?
     /// The app itself is in the way. Nothing else can be seen or touched then.
     var onInFront: (() -> Void)?
+    /// Owner interrupted while Kestrel was speaking or acting.
+    var onBargeIn: (() -> Void)?
     private func run(_ step: PlanStep, _ hands: PlanExecutor, next: PlanStep? = nil) async -> PlanExecutor.Outcome {
         let told = step.told
         if let told { dive.start(told) }
@@ -62,8 +64,13 @@ import Foundation
     var now: Double { LinkBox.clock }
     var alive: Bool { active && valid?() == true }
     private(set) var view: UInt64 = 0
+    private(set) var epoch: UInt64 = 0
     private(set) var changedAt = 0.0, seenAt = 0.0
     private var seen = [UInt8]()
+    private var frameWaiters = [(id: UInt64, cont: CheckedContinuation<Void, Never>)]()
+    private var unheldWaiters = [(id: UInt64, cont: CheckedContinuation<Void, Never>)]()
+    private var nextWaitID: UInt64 = 1
+    private var cachedPhoto: (at: Double, side: Int, quality: Double, full: CGImage, small: Data)?
     private var pump: Task<Void, Never>?
     private var ends = CallLine()
 
@@ -108,10 +115,12 @@ import Foundation
                         for await _ in pictures {
                             guard let self, active else { return }
                             await follow()
-                            // Between requests a few looks a second are plenty.
-                            if work == nil { await pause(0.15) }
+                            // Between requests a few looks a second are plenty; SCStream
+                            // pacing already lowers delivery rate when idle.
+                            if work == nil { await pause(0.20) }
                         }
                     }
+                    capture.setCaptureActive(false)
                     try await onConnected?()
                 }
                 learnNames(ears)
@@ -136,15 +145,19 @@ import Foundation
     }
     func close() {
         active = false
+        epoch &+= 1
+        wakeFrameWaiters()
+        wakeUnheldWaiters()
         microphone.stop()
         pump?.cancel(); pump = nil
         work?.cancel(); work = nil
         ears?.close(); ears = nil
-        early?.asked.cancel(); early = nil
+        early?.cancel(); early = nil
         capture = nil
         reading = nil
         fastReading = nil
         cachedControls = nil
+        cachedPhoto = nil
         line.close()
     }
     func resume(after previous: any PhoneCall) { history = (previous as? PlanCall)?.history ?? [] }
@@ -152,8 +165,17 @@ import Foundation
     // MARK: From FlightLive
 
     func arm() { if alive { microphone.enabled = true } }
-    func changeView(_ revision: UInt64, after time: Double) { view = revision }
-    func fence() {}
+    func changeView(_ revision: UInt64, after time: Double) {
+        view = revision
+        epoch &+= 1
+        wakeFrameWaiters()
+    }
+    func fence() {
+        epoch &+= 1
+        early?.cancel(); early = nil
+        wakeFrameWaiters()
+        wakeUnheldWaiters()
+    }
     func say(_ text: String) -> Bool {
         let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard active, !words.isEmpty, words.utf8.count <= 4000 else { return false }
@@ -168,22 +190,60 @@ import Foundation
 
     // MARK: Listening
 
+    /// Tracks a steering command already acted on from an interim ASR hypothesis
+    /// so the matching final hypothesis does not execute twice.
+    private var interimSteered: (steer: Steer, at: Double)?
+
     private func listen(_ heard: LocalEars.Words) {
         let words = heard.text
         guard words.contains(where: { $0.isLetter || $0.isNumber }) else { return }
         if echoes(words) { counters["echo", default: 0] += heard.final ? 1 : 0; return }
         onHeard?(words)
         guard heard.final else {
-            // Whatever it turns out to be, the next tap can wait until then.
-            if work != nil, heard.pause || [.stop, .wait].contains(Steer.read(words)) { heldUntil = now + 1.5 }
+            let interimSteer = Steer.read(words)
+            // Immediate barge-in on interim steering commands with monotonic fencing:
+            // never wait for ASR finalization timers when the owner says stop/wait/continue.
+            if let interimSteer {
+                if work != nil, interimSteer == .stop || interimSteer == .wait {
+                    if interimSteered?.steer != interimSteer || now - (interimSteered?.at ?? 0) > 2.5 {
+                        counters["bargeIn", default: 0] += 1
+                        interimSteered = (interimSteer, now)
+                        onBargeIn?()
+                        _ = steer(interimSteer)
+                    }
+                    return
+                }
+                if dive.paused, interimSteer == .goOn {
+                    if interimSteered?.steer != .goOn || now - (interimSteered?.at ?? 0) > 2.5 {
+                        counters["bargeIn", default: 0] += 1
+                        interimSteered = (.goOn, now)
+                        _ = steer(.goOn)
+                    }
+                    return
+                }
+            }
+            // Cut off Kestrel's own spoken reply immediately when the owner starts a new command.
+            if words.split(separator: " ").count >= 2 { onBargeIn?() }
+            // Hold taps briefly when the owner pauses mid-utterance during an active task.
+            if work != nil, heard.pause { heldUntil = now + 1.5; epoch &+= 1 }
             if heard.pause { plan(early: words); return }
             // Opening an app changes nothing, so it needn't wait for the rest.
-            if ahead == nil, work == nil, alive, let app = PhoneMove.opening(words) { open(ahead: app) }
+            if ThermalEnvelope.shared.policy.allowOpenAhead,
+               ahead == nil, work == nil, alive, let app = PhoneMove.opening(words) { open(ahead: app) }
             return
         }
         quietAt = microphone.lastLoud
         counters["heard", default: 0] += 1
-        if let word = Steer.read(words), steer(word) { return }
+        let finalSteer = Steer.read(words)
+        if let prev = interimSteered {
+            interimSteered = nil
+            if finalSteer == prev.steer && now - prev.at < 3.0 {
+                // Already executed immediately on interim hypothesis.
+                return
+            }
+        }
+        if let word = finalSteer, steer(word) { return }
+        onBargeIn?()
         defer { ahead = nil }
         ends.moved()
         begin(words)
@@ -206,15 +266,23 @@ import Foundation
         heldUntil = 0
         switch word {
         case .wait:
+            epoch &+= 1
+            onBargeIn?()
             workedAt = now
             dive.paused = true
-        case .goOn: dive.paused = false
+        case .goOn:
+            dive.paused = false
+            wakeUnheldWaiters()
         case .stop:
-            early?.asked.cancel(); early = nil
+            epoch &+= 1
+            onBargeIn?()
+            early?.cancel(); early = nil
             before.cancel()
             job = []
             dive.paused = false
             dive.over = true
+            wakeUnheldWaiters()
+            capture?.setCaptureActive(false)
             // A step that is on its way still ends before anything else starts.
             work = Task { [weak self] in
                 await before.value
@@ -227,12 +295,79 @@ import Foundation
         return true
     }
     func holdOrGoOn() { steer(dive.paused ? .goOn : .wait) }
-    /// True when it had to wait. The screen may be another one by then.
+    /// Event-driven wait while paused or briefly held (no 30 ms polling).
     private func waited() async -> Bool {
         guard held else { return false }
-        while active, held, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(30)) }
+        while active, held, !Task.isCancelled {
+            let timeout: Double? = dive.paused ? nil : max(0.01, heldUntil - now)
+            await waitUnheld(timeout: timeout)
+        }
         return true
     }
+
+    private func wakeFrameWaiters() {
+        let ready = frameWaiters
+        frameWaiters.removeAll(keepingCapacity: true)
+        for entry in ready { entry.cont.resume() }
+    }
+
+    private func wakeUnheldWaiters() {
+        let ready = unheldWaiters
+        unheldWaiters.removeAll(keepingCapacity: true)
+        for entry in ready { entry.cont.resume() }
+    }
+
+    func waitFrame(until deadline: Double) async {
+        let rem = deadline - now
+        guard active, rem > 0, !Task.isCancelled else { return }
+        let waitID = nextWaitID
+        nextWaitID &+= 1
+        var timer: Task<Void, Never>?
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                if !active || Task.isCancelled || now >= deadline { cont.resume(); return }
+                frameWaiters.append((waitID, cont))
+                timer = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(rem))
+                    guard let self, let idx = self.frameWaiters.firstIndex(where: { $0.id == waitID }) else { return }
+                    self.frameWaiters.remove(at: idx).cont.resume()
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, let idx = self.frameWaiters.firstIndex(where: { $0.id == waitID }) else { return }
+                self.frameWaiters.remove(at: idx).cont.resume()
+            }
+        }
+        timer?.cancel()
+    }
+
+    private func waitUnheld(timeout: Double?) async {
+        guard active, held, !Task.isCancelled else { return }
+        let waitID = nextWaitID
+        nextWaitID &+= 1
+        var timer: Task<Void, Never>?
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                if !active || !held || Task.isCancelled { cont.resume(); return }
+                unheldWaiters.append((waitID, cont))
+                if let timeout {
+                    timer = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(timeout))
+                        guard let self, let idx = self.unheldWaiters.firstIndex(where: { $0.id == waitID }) else { return }
+                        self.unheldWaiters.remove(at: idx).cont.resume()
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, let idx = self.unheldWaiters.firstIndex(where: { $0.id == waitID }) else { return }
+                self.unheldWaiters.remove(at: idx).cont.resume()
+            }
+        }
+        timer?.cancel()
+    }
+
     private static func plain(_ text: String) -> String {
         var words = text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
         while let first = words.first, words.count > 1, ["hey", "ok", "okay", "please", "now", "kestrel"].contains(first) { words.removeFirst() }
@@ -240,31 +375,67 @@ import Foundation
         return words.joined()
     }
 
-    /// Asked at the first sign of a pause. It counts only if that turns out to be
-    /// all that was said, and nothing touches the phone before then.
-    private var early: (words: String, known: Int, asked: Task<(ModelTurn, AsyncThrowingStream<String, Error>, CGImage)?, Never>)?
+    /// Hardened preemptive plan: starts model prefill AND eagerly drains streamed
+    /// lines into a `PlanLineQueue` on the first speech pause, overlapping both
+    /// end-of-speech and screen settle tails with model TTFT.
+    private struct EarlyPlan {
+        let words: String
+        let known: Int
+        let startedAt: Double
+        let prepared: Task<(queue: PlanLineQueue, producer: Task<Void, Never>, image: CGImage, promptText: String)?, Never>
+        func cancel() {
+            prepared.cancel()
+            let t = prepared
+            Task { if let ready = await t.value { ready.producer.cancel() } }
+        }
+    }
+    private var early: EarlyPlan?
     private func plan(early words: String) {
-        guard alive, ahead == nil, early?.words != Self.plain(words), Steer.read(words) == nil, PhoneMove.opening(words) == nil, PhoneMove.instant(words) == nil, !memory.knows(words) else { return }
-        early?.asked.cancel()
+        guard ThermalEnvelope.shared.policy.allowPreemptive,
+              alive, ahead == nil, early?.words != Self.plain(words),
+              Steer.read(words) == nil, PhoneMove.opening(words) == nil,
+              PhoneMove.instant(words) == nil, !memory.knows(words) else { return }
+        early?.cancel()
         counters["early", default: 0] += 1
         // A task under way will have been stopped by the time this counts.
         let during = work == nil ? [] : job
         var before = history
         if before.last?.owner == true { before.append(Self.dropped) }
-        early = (Self.plain(words), before.count, Task { [weak self] in
-            guard let self, let image = await picture(), !Task.isCancelled else { return nil }
-            let turn = ModelTurn(rules: PlanPrompt.rules(folds: capture?.pose?.folds == true), messages: before + [.init(owner: true, PlanPrompt.asked(words, during: during) + "\nThe screen now:", image: image.small)])
-            return (turn, line.ask(turn), image.full)
-        })
+        let promptText = PlanPrompt.asked(words, during: during) + "\nThe screen now:"
+        let startedAt = now
+        let prepared = Task { @MainActor [weak self] () -> (queue: PlanLineQueue, producer: Task<Void, Never>, image: CGImage, promptText: String)? in
+            guard let self, let image = await self.picture(), !Task.isCancelled else { return nil }
+            let turn = ModelTurn(rules: PlanPrompt.rules(folds: self.capture?.pose?.folds == true),
+                                 messages: before + [.init(owner: true, promptText, image: image.small)])
+            let stream = self.line.ask(turn)
+            let queue = PlanLineQueue()
+            let producer = Task {
+                var reader = PlanReader()
+                do {
+                    for try await piece in stream {
+                        for raw in reader.add(piece) { await queue.push(raw) }
+                    }
+                    for raw in reader.finish() { await queue.push(raw) }
+                    await queue.finish(stray: reader.stray, error: nil)
+                } catch {
+                    await queue.finish(stray: reader.stray, error: error)
+                }
+            }
+            return (queue, producer, image.full, promptText)
+        }
+        early = EarlyPlan(words: Self.plain(words), known: before.count, startedAt: startedAt, prepared: prepared)
     }
     private static let dropped = ModelTurn.Message(owner: false, #"{"do":"say","text":"I stopped there, because the owner said something new."}"#)
     /// The early answer to exactly these words, once, if nothing was done since.
-    private func takeEarly(_ words: String) async -> (AsyncThrowingStream<String, Error>, CGImage)? {
+    private func takeEarly(_ words: String) async -> (queue: PlanLineQueue, producer: Task<Void, Never>, image: CGImage, promptText: String)? {
         guard let kept = early else { return nil }
         early = nil
-        guard kept.words == Self.plain(words), kept.known == history.count, let (_, answer, image) = await kept.asked.value else { kept.asked.cancel(); return nil }
+        let expected = history.last?.owner == true ? history.count + 1 : history.count
+        guard kept.words == Self.plain(words), kept.known == expected,
+              let ready = await kept.prepared.value else { kept.cancel(); return nil }
         counters["earlyUsed", default: 0] += 1
-        return (answer, image)
+        note("early saved", since: kept.startedAt)
+        return ready
     }
 
     private func open(ahead app: String) {
@@ -274,9 +445,12 @@ import Foundation
     /// The request being worked on, and what was heard since it began.
     private var job = [String]()
     private func begin(_ words: String) {
+        epoch &+= 1
         work?.cancel()
         let before = work, ahead = ahead, unfinished = work == nil ? [] : job, waiting = dive.paused
         heldUntil = 0
+        wakeUnheldWaiters()
+        capture?.setCaptureActive(true)
         job = Array((unfinished + [words]).suffix(4))
         work = Task { [weak self] in
             // A step under way ends before the next request starts.
@@ -291,14 +465,14 @@ import Foundation
             guard !Task.isCancelled else { return }
             if ignored { dive = DiveLog() } else { workedAt = now; dive.over = true }
             work = nil
+            capture?.setCaptureActive(false)
         }
     }
 
-    /// True once another app is in front. Its owner may have come here to talk,
-    /// to type or only to look. After `patience` seconds it goes back by itself.
+    /// True once another app is in front. Event-driven frame/foreground waiting (no 15 ms polling).
     private func outside(after patience: Double) async -> Bool {
         guard !alive else { return true }
-        early?.asked.cancel(); early = nil
+        early?.cancel(); early = nil
         counters["inFront", default: 0] += 1
         let leave = now + patience, end = leave + 6
         var asked = false
@@ -306,12 +480,15 @@ import Foundation
             if alive {
                 // The next picture has to be of that app, without the way there.
                 let since = now
-                while active, !Task.isCancelled, now < since + 0.8, (capture?.lastFrameAt ?? 0) < since + 0.12 { try? await Task.sleep(for: .milliseconds(15)) }
+                if (capture?.lastFrameAt ?? 0) < since + 0.12 {
+                    _ = await capture?.waitForFrame(after: since + 0.12, timeout: 0.8)
+                }
                 await follow()
                 return alive
             }
             if !asked, now >= leave { asked = true; onInFront?() }
-            try? await Task.sleep(for: .milliseconds(15))
+            let nextStep = !asked ? min(leave, end) : min(end, now + 0.08)
+            await waitFrame(until: nextStep)
         }
         return false
     }
@@ -369,7 +546,12 @@ import Foundation
             // The owner said something else. What was sent before still counts.
             if kept, !answered { history.append(Self.dropped) }
         }
-        func keep(_ message: String) { kept = true; history.append(.init(owner: true, message)) }
+        var request: ModelTurn.Message?
+        func keep(_ message: String) {
+            kept = true
+            history.append(.init(owner: true, message))
+            if request == nil { request = history.last }
+        }
 
         if let route = memory.recall(words) {
             guard await outside(after: Self.look), !Task.isCancelled else { return blind() }
@@ -399,12 +581,13 @@ import Foundation
             all.append((PlanStep(act: .look), .held("")))
         }
 
-        var strikes = 0, steps = 0
+        var strikes = 0, steps = 0, headway = Headway(at: now)
         var ready = opened == nil && all.isEmpty ? await takeEarly(words) : nil
-        early = nil
-        for _ in 0..<16 {
-            _ = await waited()
-            if !alive { ready = nil }
+        early?.cancel(); early = nil
+        while !Task.isCancelled {
+            if await waited() { headway.rested(at: now) }
+            if let why = headway.verdict(at: now) { answered = true; tell(why); return }
+            if !alive { ready?.producer.cancel(); ready = nil }
             guard await outside(after: Self.look), !Task.isCancelled else { answered = true; return blind() }
             // A picture of a moving page would be out of date before it arrives.
             let given = ready
@@ -412,13 +595,17 @@ import Foundation
             var image: (full: CGImage, small: Data)?
             if given == nil {
                 if !(now - changedAt >= 0.10 && seenAt >= changedAt) {
-                    await hands.settle(since: changedAt - 0.001, least: 0, most: 0.45, rest: 0.10)
+                    await hands.settle(since: changedAt - 0.001, least: 0, most: 0.40, rest: 0.09)
                 }
                 image = await picture()
-                if image == nil { try? await Task.sleep(for: .milliseconds(80)); continue }
+                if image == nil { headway.blind(at: now); await waitFrame(until: now + 0.08); continue }
             }
-            hands.saw(given?.1 ?? image?.full)
+            headway.sees()
+            hands.saw(given?.image ?? image?.full)
             let asking = now
+            // Keep the exact sent prompt text byte-identical in history so automatic
+            // prefix caching hits 100% on subsequent turns across all providers.
+            let sentPrompt = given?.promptText ?? (text + (kept ? "" : "\nThe screen now:"))
             var trace: Trace = [], wrote = [String](), first = 0.0, stop = false, whole = false, stray = ""
             func act(_ raw: String, nextRaw: String?) async {
                 guard !stop, !Task.isCancelled else { return }
@@ -439,28 +626,37 @@ import Foundation
                 let upcoming = nextRaw.flatMap { try? PlanStep.read($0) }
                 let outcome = await run(step, hands, next: upcoming)
                 trace.append((step, outcome))
-                if !outcome.fine || steps >= 90 { stop = true }
+                if !outcome.fine || trace.count >= 90 { stop = true }
             }
             do {
-                let answer = given?.0 ?? line.ask(ModelTurn(rules: PlanPrompt.rules(folds: capture?.pose?.folds == true), messages: history + [.init(owner: true, text + (kept ? "" : "\nThe screen now:"), image: image?.small)]))
-                // Drain the model stream concurrently so later lines buffer while earlier
-                // steps execute — eliminating backpressure and enabling 1-step lookahead.
-                let queue = PlanLineQueue()
-                let producer = Task {
-                    var reader = PlanReader()
-                    do {
-                        for try await piece in answer {
-                            for raw in reader.add(piece) { await queue.push(raw) }
+                // Reuse the already-streaming preemptive queue when available, or start a fresh stream.
+                let queue: PlanLineQueue
+                let producer: Task<Void, Never>
+                if let given {
+                    queue = given.queue
+                    producer = given.producer
+                } else {
+                    let answer = line.ask(ModelTurn(rules: PlanPrompt.rules(folds: capture?.pose?.folds == true),
+                                                    messages: history + [.init(owner: true, sentPrompt, image: image?.small)]))
+                    let q = PlanLineQueue()
+                    queue = q
+                    producer = Task {
+                        var reader = PlanReader()
+                        do {
+                            for try await piece in answer {
+                                for raw in reader.add(piece) { await q.push(raw) }
+                            }
+                            for raw in reader.finish() { await q.push(raw) }
+                            await q.finish(stray: reader.stray, error: nil)
+                        } catch {
+                            await q.finish(stray: reader.stray, error: error)
                         }
-                        for raw in reader.finish() { await queue.push(raw) }
-                        await queue.finish(stray: reader.stray, error: nil)
-                    } catch {
-                        await queue.finish(stray: reader.stray, error: error)
                     }
                 }
                 defer {
                     // After the last step only the goodbye is missing. Hearing it keeps the
-                    // connection for the next plan, and hanging up would cost a new one.
+                    // session for the next plan. Cancelling mid-stream sends an in-band cancel
+                    // frame over the multiplexed Mac bridge without tearing down the socket.
                     if whole, !Task.isCancelled { Task { try? await Task.sleep(for: .seconds(2)); producer.cancel() } } else { producer.cancel() }
                 }
                 while let raw = try await queue.pop() {
@@ -488,7 +684,7 @@ import Foundation
                 }
             }
             guard active, !Task.isCancelled else { return }
-            keep(text)
+            keep(sentPrompt)
             if wrote.isEmpty {
                 // Some models forget the format. Their words are still an answer.
                 let said = stray
@@ -501,7 +697,8 @@ import Foundation
                 continue
             }
             history.append(.init(owner: false, wrote.joined(separator: "\n")))
-            trim()
+            history = ModelTurn.shortened(history, keeping: request)
+            headway.turn(moved: changedAt >= asking && trace.contains { $0.step.acts && $0.outcome.fine }, at: now)
             all += trace
             if trace.contains(where: { $0.step.acts && $0.outcome.fine }) { onStep?(trace.allSatisfy(\.outcome.fine) ? .success : .failed) }
             if let last = trace.last, last.step.ends {
@@ -532,6 +729,7 @@ import Foundation
                     guard during.isEmpty else {
                         counters["overheard", default: 0] += 1
                         text = PlanPrompt.carryOn(during)
+                        request = nil
                         during = []
                         // It was told to wait, and still is.
                         if waiting { dive.paused = true }
@@ -546,11 +744,8 @@ import Foundation
                 }
             }
             let sent = trace.last { $0.step.acts } != nil
-            text = PlanPrompt.report(trace, still: sent && changedAt < asking)
+            text = PlanPrompt.report(trace, still: sent && changedAt < asking) + (headway.stalled ? PlanPrompt.stuck : "")
         }
-        guard !Task.isCancelled else { return }
-        answered = true
-        tell("That took too many steps, so I stopped.")
     }
     /// The last thing it did was checked, or at least changed the screen.
     private func proven(_ trace: Trace) -> Bool {
@@ -583,11 +778,6 @@ import Foundation
         timings.append(String(format: "%@ %.2fs", what, now - since))
         if timings.count > 200 { timings.removeFirst(100) }
     }
-    private func trim() {
-        guard history.count > 60 else { return }
-        history = Array(history.suffix(40))
-        while let first = history.first, !first.owner { history.removeFirst() }
-    }
     private func tell(_ words: String, question: Bool = false) {
         ends.said(words, question: question || words.hasSuffix("?"))
         if SpeechChoice.aloud {
@@ -603,7 +793,7 @@ import Foundation
     private var fastReading: (at: Double, taken: Double, work: Task<[ScreenItem], Never>)?
     private var cachedControls: (at: Double, view: UInt64, taken: Double, items: [ScreenItem]?)?
 
-    func text() async -> [ScreenItem] { await text(fast: false) }
+    func text() async -> [ScreenItem] { await text(fast: ThermalEnvelope.shared.policy.preferFastOCR) }
     func text(fast: Bool) async -> [ScreenItem] {
         guard let image = frame else { return [] }
         if fast {
@@ -630,16 +820,23 @@ import Foundation
     }
     func pause(_ seconds: Double) async { try? await Task.sleep(for: .seconds(seconds)) }
     func say(_ text: String) { tell(text) }
-    func perform(_ gesture: Gesture) async -> Bool {
+    func perform(_ gesture: Gesture) async -> Bool { await perform(gesture, epoch: epoch) }
+    func perform(_ gesture: Gesture, epoch expected: UInt64) async -> Bool {
+        // Reject stale gestures immediately if barge-in, stop, pause, or view change occurred.
+        guard epoch == expected || gesture.navigation else { counters["fenced", default: 0] += 1; return false }
         // After a wait, a place on the old picture means nothing. An app still opens.
         if await waited(), !gesture.navigation { return false }
+        guard epoch == expected || gesture.navigation else { counters["fenced", default: 0] += 1; return false }
         if !gesture.navigation {
             // Nothing was sent yet, so waiting for a repair is safe.
             let limit = now + 6
-            while alive, clear?() == false, now < limit, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(60)) }
+            while alive, clear?() == false, now < limit, !Task.isCancelled {
+                guard epoch == expected else { counters["fenced", default: 0] += 1; return false }
+                try? await Task.sleep(for: .milliseconds(60))
+            }
         }
-        // Its owner may have spoken up during that.
-        guard !held || gesture.navigation else { return false }
+        // Its owner may have spoken up or steered during that.
+        guard (!held && epoch == expected) || gesture.navigation else { counters["fenced", default: 0] += 1; return false }
         guard gesture.valid, alive, !Task.isCancelled, let perform else { return false }
         actedAt = now
         cachedControls = nil
@@ -653,11 +850,23 @@ import Foundation
         let next = await Task.detached(priority: .userInitiated) { ScreenPatch.outline(image) }.value
         guard !next.isEmpty else { return }
         onFrame?()
-        if ScreenPatch.differs(before, next) { changedAt = at; seen = next }
+        if ScreenPatch.differs(before, next) {
+            changedAt = at
+            seen = next
+            cachedPhoto = nil
+        }
+        wakeFrameWaiters()
     }
     private func picture() async -> (full: CGImage, small: Data)? {
+        let policy = ThermalEnvelope.shared.policy
+        let side = policy.photoMaxSide, quality = policy.photoQuality
+        if let cached = cachedPhoto, cached.at == changedAt, cached.side == side, cached.quality == quality {
+            return (cached.full, cached.small)
+        }
         guard let image = frame, ScreenFrame.hasContrast(image),
-              let photo = await Task.detached(priority: .userInitiated, operation: { ScreenPatch.photo(image) }).value else { return nil }
+              let photo = await Task.detached(priority: .userInitiated, operation: { ScreenPatch.photo(image, tall: side, quality: quality) }).value else { return nil }
+        let frameAt = changedAt
+        cachedPhoto = (frameAt, side, quality, image, photo.data)
         counters["pictures", default: 0] += 1
         return (image, photo.data)
     }

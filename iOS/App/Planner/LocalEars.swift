@@ -2,9 +2,20 @@ import AVFoundation
 import Foundation
 import Speech
 
-/// Decides when to stop and read what was said. It goes by the quiet after the
-/// voice, because the text arrives in bursts and late.
+/// Semantic endpointing: decides when to finalize speech using both acoustic
+/// silence and utterance completeness, replacing fixed timers and 15 ms polling.
 struct EarsEnd {
+    enum Completeness: Equatable, Sendable {
+        /// Short steering or complete single-shot commands ("stop", "open maps", "turn on dark mode").
+        case immediateCommand
+        /// Syntactically complete sentence or question.
+        case complete
+        /// Unclassified / empty text (fallback baseline timings).
+        case neutral
+        /// Semantically hanging or mid-clause ("open settings and", "turn on", "search for").
+        case incomplete
+    }
+
     private var since = 0.0, held = false, grace = 0.6
     /// When the voice first came after that. A long silence before it is no speech.
     private var began: Double?
@@ -15,38 +26,145 @@ struct EarsEnd {
     mutating func nothing(at now: Double) { since = now; began = nil; held = false; grace = 0 }
     /// What was read isn't a whole request yet, so give its owner more time.
     mutating func hold() { held = true }
+
+    /// Classifies partial transcript completeness for semantic endpointing.
+    static func classify(_ text: String) -> Completeness {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .neutral }
+        if hanging(trimmed) { return .incomplete }
+        let words = trimmed.lowercased().filter { $0 != "'" && $0 != "’" }
+            .split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        guard !words.isEmpty else { return .neutral }
+
+        // Strip common wake/filler prefixes to inspect the core command.
+        var core = words
+        while let first = core.first, core.count > 1,
+              ["kestrel", "hey", "ok", "okay", "please", "now", "just", "um", "uh"].contains(first) {
+            core.removeFirst()
+        }
+        while let last = core.last, core.count > 1,
+              ["please", "now", "kestrel", "thanks"].contains(last) {
+            core.removeLast()
+        }
+        let joined = core.joined(separator: " ")
+
+        // Immediate steering / navigation commands finish right away.
+        if ["stop", "stop it", "stop that", "cancel", "cancel it", "never mind", "nevermind", "forget it",
+            "wait", "wait a second", "wait a sec", "hold on", "hang on", "pause", "pause it",
+            "continue", "go on", "carry on", "keep going", "resume", "go ahead", "unpause",
+            "go home", "home screen", "go back", "scroll down", "scroll up"].contains(joined) {
+            return .immediateCommand
+        }
+        // Complete short verb + object commands ("open maps", "tap general", "turn on dark mode").
+        if let first = core.first {
+            if ["open", "launch", "tap", "click", "press", "select"].contains(first), (2...3).contains(core.count) {
+                return .immediateCommand
+            }
+            if core.count >= 3 && core.count <= 5,
+               (joined.hasPrefix("turn on ") || joined.hasPrefix("turn off ") ||
+                joined.hasPrefix("switch on ") || joined.hasPrefix("switch off ") ||
+                joined.hasPrefix("enable ") || joined.hasPrefix("disable ")) {
+                return .immediateCommand
+            }
+        }
+        // Terminal punctuation or complete multi-word questions/statements.
+        if trimmed.hasSuffix("?") || trimmed.hasSuffix(".") || trimmed.hasSuffix("!") {
+            return words.count >= 2 ? .complete : .neutral
+        }
+        if words.count >= 4 {
+            return .complete
+        }
+        return .neutral
+    }
+
+    private func thresholds(for text: String) -> (quietGap: Double, settleGap: Double, writtenGap: Double, pauseQuiet: Double, pauseWritten: Double) {
+        if held {
+            return (quietGap: 1.05, settleGap: 0.14, writtenGap: 1.8, pauseQuiet: 0.25, pauseWritten: 0.45)
+        }
+        switch Self.classify(text) {
+        case .immediateCommand:
+            return (quietGap: 0.16, settleGap: 0.07, writtenGap: 0.55, pauseQuiet: 0.08, pauseWritten: 0.16)
+        case .complete:
+            return (quietGap: 0.22, settleGap: 0.10, writtenGap: 0.75, pauseQuiet: 0.10, pauseWritten: 0.20)
+        case .neutral:
+            return (quietGap: 0.33, settleGap: 0.14, writtenGap: 1.05, pauseQuiet: 0.12, pauseWritten: 0.25)
+        case .incomplete:
+            return (quietGap: 0.90, settleGap: 0.16, writtenGap: 1.65, pauseQuiet: 0.30, pauseWritten: 0.55)
+        }
+    }
+
     /// `written` is when text last came in. A voice too soft to count as loud
     /// still gets written down. Text right after the start is the last sentence's.
-    mutating func ends(quiet: Double, written: Double = 0, now: Double) -> Bool {
+    mutating func ends(quiet: Double, written: Double = 0, now: Double, text: String = "") -> Bool {
+        let t = thresholds(for: text)
         // In a noisy room it is never quiet, but the text still comes to an end.
-        if written > since + grace, now - written >= (held ? 1.8 : 1.05) { return true }
+        if written > since + grace, now - written >= t.writtenGap { return true }
         // Nobody spoke. After a pause in a sentence, what was read still counts.
         if quiet <= since, !held { return false }
         if quiet > since, began == nil { began = quiet }
         // Music never gets quiet, so a long stretch is read anyway.
         // Don't finalize right on top of a freshly emitted word while the recognizer is still decoding.
-        let settled = written <= since || now - written >= 0.14
-        return (now - quiet >= (held ? 1.05 : 0.33) && settled) || now - (began ?? now) >= 20
+        let settled = written <= since || now - written >= t.settleGap
+        return (now - quiet >= t.quietGap && settled) || now - (began ?? now) >= 20
     }
+
     /// Early sign of a pause so the planner can prepare before finalization.
-    func pausing(quiet: Double, written: Double, now: Double) -> Bool {
+    func pausing(quiet: Double, written: Double, now: Double, text: String = "") -> Bool {
         guard !held else { return false }
-        if quiet > since, now - quiet >= 0.12, written <= since || now - written >= 0.08 { return true }
-        return written > since + grace && now - written >= 0.25
+        let t = thresholds(for: text)
+        if quiet > since, now - quiet >= t.pauseQuiet, written <= since || now - written >= 0.06 { return true }
+        return written > since + grace && now - written >= t.pauseWritten
     }
+
+    /// Exact seconds until the next pause hint or finalization deadline, or `nil` when idle
+    /// so the endpoint task can sleep with zero polling wakeups during silence.
+    func nextWakeDelay(quiet: Double, written: Double, now: Double, text: String = "", hinted: Bool = false) -> Double? {
+        let t = thresholds(for: text)
+        var earliest: Double?
+        func consider(_ target: Double) {
+            let rem = max(0.005, target - now)
+            earliest = earliest.map { min($0, rem) } ?? rem
+        }
+        if written > since + grace {
+            consider(written + t.writtenGap)
+            if !held && !hinted { consider(written + t.pauseWritten) }
+        }
+        if quiet > since || held {
+            let quietTarget = max(quiet + t.quietGap, written > since ? written + t.settleGap : 0)
+            consider(quietTarget)
+            if let began { consider(began + 20) }
+            if !held && !hinted && quiet > since {
+                let hintTarget = max(quiet + t.pauseQuiet, written > since ? written + 0.06 : 0)
+                consider(hintTarget)
+            }
+        }
+        return earliest
+    }
+
     func spoke(_ loud: Double) -> Bool { loud > since }
-    /// "Turn on" and "and then" are not whole requests.
+
+    /// "Turn on", "open", "search for", and "and then" are not whole requests.
     static func hanging(_ text: String) -> Bool {
         let words = text.lowercased().split { !$0.isLetter }.map(String.init), last = words.last ?? "", before = words.dropLast().last ?? ""
         // "Turn it on" and "which version am I on" are whole, "and tell me" isn't.
-        if last == "on" { return !["it", "this", "that", "them", "i", "am", "is"].contains(before) }
-        if last == "me" { return ["tell", "show"].contains(before) }
-        return ["and", "then", "the", "a", "an", "to", "in", "on", "my", "with", "for", "of", "or", "um", "uh"].contains(last)
+        if last == "on" { return !["it", "this", "that", "them", "i", "am", "is", "hold", "hang", "go", "carry"].contains(before) }
+        if last == "off" { return words.count <= 2 && ["turn", "switch"].contains(before) }
+        if last == "me" { return ["tell", "show", "remind", "send", "give"].contains(before) }
+        // Single dangling transitive verbs awaiting their target object.
+        if words.count == 1 && ["open", "tap", "click", "press", "select", "turn", "set", "switch", "search", "find", "text", "call", "send", "add", "remind", "change", "enable", "disable", "go", "show", "tell"].contains(last) {
+            return true
+        }
+        // Multi-word clauses ending in dangling verb/preposition/conjunction.
+        if ["open", "tap", "click", "set", "search", "find", "text", "call", "send", "add", "remind", "change", "enable", "disable"].contains(last) {
+            return true
+        }
+        return ["and", "then", "the", "a", "an", "to", "in", "on", "my", "with", "for", "of", "or", "um", "uh", "into", "from", "at", "about"].contains(last)
     }
 }
 
 /// Speech to text on this iPhone. The sound never leaves it, and no service has
-/// to support audio.
+/// to support audio. Gates `SpeechAnalyzer` behind lightweight VAD + AEC so
+/// silence and Kestrel's own TTS stop burning ASR cycles.
 final class LocalEars: @unchecked Sendable {
     struct Words: Sendable, Equatable {
         let text: String; let final: Bool
@@ -81,6 +199,8 @@ final class LocalEars: @unchecked Sendable {
 
     private let microphone: LiveVoice
     private let lock = NSLock()
+    private let aec = EchoCanceller()
+    private let vad = VoiceActivityGate()
     private var analyzer: SpeechAnalyzer?
     private var input: AsyncStream<AnalyzerInput>.Continuation?
     private var format: AVAudioFormat?, converter: AVAudioConverter?
@@ -89,11 +209,15 @@ final class LocalEars: @unchecked Sendable {
     private let source = LocalEars.sharedSource
     private var work = [Task<Void, Never>]()
     // Guarded by `lock`.
-    private var fed = 0.0, written = 0.0, settled = "", moving = "", ended = false
+    private var fed = 0.0, written = 0.0, speechLoud = 0.0, settled = "", moving = "", ended = false
     private var settleWaiter: CheckedContinuation<Void, Never>?
+    private var endpointWaiter: CheckedContinuation<Void, Never>?
+    private var endpointPending = false
     private var feed: AsyncThrowingStream<Words, Error>.Continuation?
 
     init(_ microphone: LiveVoice) { self.microphone = microphone }
+
+    var gateStats: VoiceActivityGate.Stats { vad.currentStats }
 
     /// Downloads Apple's speech files for this language the first time. The
     /// dictation one knows names it is told about, and keeps first words that
@@ -212,31 +336,102 @@ final class LocalEars: @unchecked Sendable {
         if let module = module as? SpeechTranscriber { follow(module.results) { ($0.text, $0.range, $0.isFinal) } }
         if let module = module as? DictationTranscriber { follow(module.results) { ($0.text, $0.range, $0.isFinal) } }
         try await analyzer.start(inputSequence: sound)
+        microphone.sendReference = { [weak self] samples, rate in
+            guard let self else { return }
+            if samples.isEmpty || rate <= 0 { self.aec.clearReference() }
+            else { self.aec.pushReference(samples, sampleRate: rate) }
+        }
         microphone.send = { [weak self] in self?.hear($0) }
+        // Event-driven semantic endpoint loop: sleeps indefinitely during silence
+        // and schedules exact deadline wakes only while an utterance is active.
         work.append(Task { [weak self] in
             var end = EarsEnd()
             end.begin(at: ProcessInfo.processInfo.systemUptime)
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(15))
                 guard let self else { return }
-                let now = ProcessInfo.processInfo.systemUptime, held = held
-                let loud = microphone.lastLoud
-                let written = lock.withLock { self.written }
-                guard end.ends(quiet: loud, written: written, now: now) else {
-                    if !held, end.pausing(quiet: loud, written: written, now: now) {
-                        let text = lock.withLock { (self.settled + self.moving).trimmingCharacters(in: .whitespacesAndNewlines) }
-                        if text != hinted, !text.isEmpty, !EarsEnd.hanging(text) { hinted = text; feed.yield(Words(text: text, final: false, pause: true)) }
+                let now = ProcessInfo.processInfo.systemUptime
+                let held = self.held
+                let (written, loud, currentText, isEnded): (Double, Double, String, Bool) = self.lock.withLock {
+                    let combined = (self.settled + self.moving).trimmingCharacters(in: .whitespacesAndNewlines)
+                    return (self.written, self.speechLoud, combined, self.ended)
+                }
+                if isEnded { return }
+                if end.ends(quiet: loud, written: written, now: now, text: currentText) {
+                    let text = await self.read()
+                    if text.isEmpty {
+                        end.nothing(at: now)
+                    } else if EarsEnd.hanging(text), !held {
+                        self.held = true
+                        end.hold()
+                    } else {
+                        self.hand(over: text)
+                        end.begin(at: ProcessInfo.processInfo.systemUptime)
                     }
                     continue
                 }
-                let text = await read()
-                if text.isEmpty { end.nothing(at: now) } else if EarsEnd.hanging(text), !held { self.held = true; end.hold() } else { hand(over: text); end.begin(at: now) }
+                if !held, !currentText.isEmpty, end.pausing(quiet: loud, written: written, now: now, text: currentText) {
+                    if currentText != self.hinted, !EarsEnd.hanging(currentText) {
+                        self.hinted = currentText
+                        feed.yield(Words(text: currentText, final: false, pause: true))
+                    }
+                }
+                let delay = end.nextWakeDelay(quiet: loud, written: written, now: now, text: currentText, hinted: !self.hinted.isEmpty && self.hinted == currentText)
+                await self.waitEndpointEvent(timeout: delay)
             }
         })
         return words
     }
     /// Only touched by the task above.
     private var held = false, hinted = ""
+
+    private func signalEndpoint() {
+        let waiter: CheckedContinuation<Void, Never>? = lock.withLock {
+            if let cont = endpointWaiter {
+                endpointWaiter = nil
+                return cont
+            }
+            endpointPending = true
+            return nil
+        }
+        waiter?.resume()
+    }
+
+    private func waitEndpointEvent(timeout: Double?) async {
+        let immediate: Bool = lock.withLock {
+            if ended { return true }
+            if endpointPending {
+                endpointPending = false
+                return true
+            }
+            return false
+        }
+        if immediate { return }
+
+        var timerTask: Task<Void, Never>?
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let resumeNow: Bool = lock.withLock {
+                    if ended || Task.isCancelled { return true }
+                    if endpointPending {
+                        endpointPending = false
+                        return true
+                    }
+                    endpointWaiter = cont
+                    return false
+                }
+                if resumeNow { cont.resume(); return }
+                if let timeout {
+                    timerTask = Task { [weak self] in
+                        try? await Task.sleep(for: .seconds(timeout))
+                        self?.signalEndpoint()
+                    }
+                }
+            }
+        } onCancel: { [weak self] in
+            self?.signalEndpoint()
+        }
+        timerTask?.cancel()
+    }
 
     private func follow<S: AsyncSequence & Sendable>(_ results: S, _ read: @escaping @Sendable (S.Element) -> (AttributedString, CMTimeRange, Bool)) {
         work.append(Task { [weak self] in
@@ -266,12 +461,15 @@ final class LocalEars: @unchecked Sendable {
             return ((settled + moving).trimmingCharacters(in: .whitespacesAndNewlines), waiter)
         }
         waiter?.resume()
+        signalEndpoint()
         if let whole, !whole.isEmpty { feed?.yield(Words(text: whole, final: false)) }
     }
     /// Has everything heard until now written down, and reads it.
     private func read() async -> String {
         let time = lock.withLock { fed }
-        try? await analyzer?.finalize(through: CMTime(seconds: time, preferredTimescale: 16_000))
+        if time > 0 {
+            try? await analyzer?.finalize(through: CMTime(seconds: time, preferredTimescale: 16_000))
+        }
         // If finalization hasn't already delivered the final result, wake as soon as it arrives.
         await waitForSettled()
         return lock.withLock { (settled + moving).trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -302,7 +500,61 @@ final class LocalEars: @unchecked Sendable {
         feed?.yield(Words(text: text, final: true))
     }
     /// 16 kHz mono from the shared microphone, in pieces of 20 ms.
+    /// Runs AEC (when TTS is active) and lightweight VAD gating before feeding `SpeechAnalyzer`.
     private func hear(_ sound: Data) {
+        let sampleCount = sound.count / 2
+        guard sampleCount > 0, format != nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+
+        // 1. Acoustic Echo Cancellation when Kestrel is speaking on speaker.
+        var effectivePCM = sound
+        var aecResult: EchoCanceller.Result?
+        if aec.isReferenceActive {
+            var floats = [Float](repeating: 0, count: sampleCount)
+            let invScale: Float = 1.0 / 32_768.0
+            sound.withUnsafeBytes { raw in
+                guard let src = raw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
+                for i in 0..<sampleCount { floats[i] = Float(Int16(littleEndian: src[i])) * invScale }
+            }
+            let res = aec.processMic(&floats, at: now)
+            aecResult = res
+            if res.active {
+                var cleaned = Data(count: sampleCount * 2)
+                cleaned.withUnsafeMutableBytes { outRaw in
+                    guard let dst = outRaw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
+                    for i in 0..<sampleCount {
+                        let v = floats[i] * 32_768.0
+                        let clamped = max(-32_768.0, min(32_767.0, v.isNaN ? 0 : v))
+                        dst[i] = Int16(clamping: Int32(clamped)).littleEndian
+                    }
+                }
+                effectivePCM = cleaned
+            }
+        }
+
+        // 2. Lightweight VAD with 300 ms pre-roll ring buffer.
+        let hasPendingText = lock.withLock { !settled.isEmpty || !moving.isEmpty }
+        let (decision, speechDetected) = vad.process(pcm16: effectivePCM, aec: aecResult, forceOpen: false)
+        if speechDetected {
+            lock.withLock { speechLoud = now }
+            signalEndpoint()
+        } else if hasPendingText, case .drop = decision {
+            // Keep endpoint awake until pending text settles even if VAD just closed.
+            signalEndpoint()
+        }
+
+        switch decision {
+        case .drop:
+            return
+        case .flush(let frames):
+            for chunk in frames { feedAnalyzer(chunk) }
+            signalEndpoint()
+        case .forward(let chunk):
+            feedAnalyzer(chunk)
+        }
+    }
+
+    private func feedAnalyzer(_ sound: Data) {
         let count = AVAudioFrameCount(sound.count / 2)
         guard count > 0, let format else { return }
         lock.withLock { fed += Double(count) / 16_000 }
@@ -353,13 +605,17 @@ final class LocalEars: @unchecked Sendable {
         }
     }
     func close() {
-        let waiter: CheckedContinuation<Void, Never>? = lock.withLock {
+        let (settle, endpoint): (CheckedContinuation<Void, Never>?, CheckedContinuation<Void, Never>?) = lock.withLock {
             ended = true
-            defer { settleWaiter = nil }
-            return settleWaiter
+            defer { settleWaiter = nil; endpointWaiter = nil }
+            return (settleWaiter, endpointWaiter)
         }
-        waiter?.resume()
+        settle?.resume()
+        endpoint?.resume()
         microphone.send = nil
+        microphone.sendReference = nil
+        aec.clearReference()
+        vad.reset()
         input?.finish()
         feed?.finish()
         work.forEach { $0.cancel() }

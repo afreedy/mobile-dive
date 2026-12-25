@@ -12,18 +12,18 @@ import Foundation
 @MainActor final class AVAudioSession {
     enum Category { case playback, playAndRecord }
     enum Mode { case `default` }
-    enum Option { case mixWithOthers, defaultToSpeaker, allowBluetoothHFP, notifyOthersOnDeactivation }
+    enum CategoryOptions { case mixWithOthers, defaultToSpeaker, allowBluetoothA2DP, notifyOthersOnDeactivation }
     enum ErrorCode: Int { case cannotStartPlaying = 561015905 }
     static let shared = AVAudioSession()
     static func sharedInstance() -> AVAudioSession { shared }
     var categories = [Category]()
     var active = false
     var refused = false
-    func setCategory(_ category: Category, mode: Mode, options: [Option]) throws {
+    func setCategory(_ category: Category, mode: Mode, options: [CategoryOptions]) throws {
         precondition(options.contains(.mixWithOthers))
         categories.append(category)
     }
-    func setActive(_ enabled: Bool, options: Option? = nil) throws {
+    func setActive(_ enabled: Bool, options: CategoryOptions? = nil) throws {
         if enabled && refused {
             throw NSError(domain: NSOSStatusErrorDomain, code: ErrorCode.cannotStartPlaying.rawValue)
         }
@@ -32,6 +32,7 @@ import Foundation
 }
 
 @MainActor final class VoiceCapture {
+    static let loud: [AVAudioSession.CategoryOptions] = [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
     static weak var audioOwner: VoiceCapture?
     enum Stage { case idle, picker }
     var stage = Stage.idle

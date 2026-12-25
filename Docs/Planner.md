@@ -29,6 +29,7 @@ A plan is plain text, one JSON object to a line (`PlanStep`, `PlanPrompt`). No s
 - A place on the picture counts only while that part of the screen still looks the same. After that, a step has to find its words. Two matches without a clear place are refused.
 - A switch is read first and left alone if it is already right. If its state can't be read, the plan stops.
 - A step that was sent is never sent again. If its check fails, the model is told it was sent but not confirmed.
+- A request has no fixed number of steps. It ends when at least twelve answers in a row and a minute changed nothing, when there is no picture for 20 seconds, or after 400 answers.
 - “Done” needs a check that came true or a screen that changed. An answer needs a picture from after the last step.
 - Only routes that start by opening an app, find everything by words and were checked at every step are remembered. Typed text never is. Two failures in a row forget a route.
 
@@ -53,7 +54,7 @@ node Bridge/mac.mjs --copy
 
 Then open Your AI → Your Mac on the iPhone and paste. The link holds a key: treat it like a password. To pair again with a new one, delete `~/Library/Application Support/Mobile Dive/bridge.json` and restart the bridge.
 
-Each question and answer is sealed with that key (ChaCha20-Poly1305) and good once. Claude Code runs without tools, settings or saved sessions. The bridge uses the newest Codex on the Mac, including the one inside the ChatGPT app, because an old one isn't told about new models. Codex runs with its shell, web search and MCP servers off, read-only, and every permission request refused. Codex still reads your global `AGENTS.md`, because it has no switch for that, and is told to ignore it.
+Each question and answer is sealed with that key (ChaCha20-Poly1305) and good once. Claude Code runs without tools, settings or saved sessions. The bridge uses the newest Codex on the Mac, including the one inside the ChatGPT app, because an old one isn't told about new models. Codex runs with its shell, web search, code runner, other agents and MCP servers off, read-only, and every permission request refused. Codex still reads your global `AGENTS.md`, because it has no switch for that, and is told to ignore it.
 
 **Several accounts.** Your AI lists every Codex, Claude Code and Antigravity sign-in the bridge finds and marks the one in use. Pick another there. `node Bridge/accounts.mjs` lists them on the Mac, and `node Bridge/accounts.mjs add codex work` signs in to one more (also `claude` and `antigravity`, with any name). The iPhone gets their names, email addresses and plans, never a token or a folder. An account that has signed out gives an error and is never swapped for another.
 

@@ -624,6 +624,14 @@ import AVFAudio
             }
             self.finish(failure.map{.session($0)},code:failure==nil ? "share-ended":"capture-error")
         }
+        var outputs=0
+        screen.onOutput={ [weak self,weak screen] note in
+            guard let self,self.ticket==id else {return}
+            outputs+=1
+            if outputs<=12 {self.link?.mark("output",note:note)}
+            // A new output can stop the voice's player.
+            if self.phase == .live {self.voice.begin(systemSpeech:screen?.systemSpeech ?? false)}
+        }
         screen.onReady={ [weak self,weak service,weak screen] in
             guard let self,self.ticket==id,let service,let screen else {return}
             self.phase = .connecting;self.status=fromControl ? "Connecting…" : "Tap outside the sharing panel to continue."
@@ -699,6 +707,10 @@ import AVFAudio
         (service as? PlanCall)?.onInFront={ [weak self] in
             guard let self,self.ticket==id else {return}
             self.goBack()
+        }
+        (service as? PlanCall)?.onBargeIn={ [weak self] in
+            guard let self,self.ticket==id else {return}
+            self.voice.stop()
         }
         service.valid={ [weak self] in self?.videoReady(id)==true }
         service.clear={ [weak self] in self?.videoReady(id)==true && self?.recovery.paused == false }
@@ -795,7 +807,7 @@ import AVFAudio
         try check(id)
         let end=now+6
         while now<end {
-            try await Task.sleep(for:.milliseconds(20))
+            _ = await capture.waitForFrame(after: departed, timeout: 0.08)
             try check(id)
             if app.applicationState == .background,now-departed>0.15,capture.lastFrameAt>departed,
                let front=await driver.current(),front.valid,let top=front.pid,
@@ -804,6 +816,8 @@ import AVFAudio
                 try activate(id,top:top,after:departed)
                 return
             }
+            if capture.lastFrameAt <= departed { continue }
+            try await Task.sleep(for:.milliseconds(40))
         }
         throw FlightFault.home
     }
@@ -855,8 +869,9 @@ import AVFAudio
     private func supervise(_ id:UUID) {
         monitor=Task { [weak self] in
             while !Task.isCancelled {
-                // Beside the inputs, never in front of them.
-                do {try await Task.sleep(for:.milliseconds(250))}catch{return}
+                // Beside the inputs, never in front of them. Adapt cadence to thermal envelope.
+                let interval = ThermalEnvelope.shared.policy.superviseIntervalMs
+                do {try await Task.sleep(for:.milliseconds(interval))}catch{return}
                 guard let self,self.ticket==id,self.phase == .live,let driver=self.driver else {return}
                 let previous=self.lastContext
                 let wasPaused=self.recovery.paused
@@ -926,7 +941,8 @@ import AVFAudio
     /// ends without its app, is told once a minute that the call goes on.
     private func forgotten()->Bool {
         if ask != nil || voice.talking {askedAt=now}
-        if QuietLimit.over(now-max(askedAt,session?.busyAt ?? 0),sound:level>0.2,limit:quietLimit) {return true}
+        let soundLevel = max(level, capture?.level ?? 0)
+        if QuietLimit.over(now-max(askedAt,session?.busyAt ?? 0),sound:soundLevel>0.2,limit:quietLimit) {return true}
         if now-renewedAt>=60 {
             renewedAt=now
             // Long calls can outlive the control's cached phase.
@@ -937,13 +953,14 @@ import AVFAudio
     }
     private func tick(_ id:UUID){
         if !app.isProtectedDataAvailable {stop();return}
-        if let capture {level=capture.level}
+        let visible = app.applicationState == .active
+        if visible, let capture {level=capture.level}
         if phase != .live {
             if case .downloading = supportStep {return} // Its own limits apply.
             if now-launched >= (preparing ? 260 : 170) {finish(.setupTimeout,code:"timeout")}
             return
         }
-        activeSeconds=Int(now-started)
+        if visible { activeSeconds=Int(now-started) }
         if forgotten() {finish(nil,code:"quiet");return}
         if let capture,now-capture.lastAudioAt>MicWatch.limit+2 {finish(.noMedia,code:"audio-stopped");return}
         if now-lineUp>8 && app.applicationState != .active && (frames==0 || session?.voice.deliveredFrames==0) {
@@ -997,9 +1014,9 @@ import AVFAudio
         // iOS reports Home as in front about a second after the press.
         arriving=issued+1.8
         service.fence()
-        // Accept the first actual transition instead of sleeping on every launch.
-        while capture.lastFrameAt<=issued,now<issued+0.4 {
-            try await Task.sleep(for:.milliseconds(15))
+        // Event-driven wait for the first post-navigation frame instead of 15 ms polling.
+        if capture.lastFrameAt <= issued {
+            _ = await capture.waitForFrame(after: issued, timeout: 0.4)
             try check(id)
         }
         // Nothing moved: this screen was already the destination.
@@ -1359,6 +1376,15 @@ final class MicRoute:@unchecked Sendable {
     /// Mean square levels: the room before the voice, and while it speaks.
     private var room=0.0,heard=0.0,count=0.0
     func use(_ next:any VoiceInput){lock.withLock{input=next}}
+    /// Feed speaker TTS samples into the active voice input's AEC reference buffer.
+    func reference(_ samples:[Float],sampleRate:Double){
+        let target=lock.withLock{input}
+        target?.pushPlaybackReference(samples,sampleRate:sampleRate)
+    }
+    func clearReference(){
+        let target=lock.withLock{input}
+        target?.pushPlaybackReference([],sampleRate:0)
+    }
     /// Kestrel is about to speak. Muted, the call gets silence, not a gap.
     func speaking(muted:Bool){lock.withLock{
         if !speaking {heard=0;count=0}

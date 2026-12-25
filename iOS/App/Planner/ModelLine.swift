@@ -27,6 +27,7 @@ import Foundation
         warmTask?.cancel()
         warmTask = nil
         http.invalidateAndCancel()
+        MacLink.closeIdle()
     }
 
     /// Pre-warms the Mac bridge (TCP + engine spare pool) or caches the default model list ahead of the first request.

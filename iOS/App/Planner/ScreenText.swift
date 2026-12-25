@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreML
 import Foundation
 import Vision
 
@@ -19,37 +20,61 @@ struct ScreenItem: Equatable, Sendable {
 
 enum ScreenText {
     private static let lock = NSLock()
-    /// When iOS revokes GPU access in the background, skip the failing GPU try
-    /// for a while instead of paying a failed Vision pass on every OCR call.
-    private static var preferCPUUntil = 0.0
-    private static var cachedCPUChecked = false
+    /// When iOS revokes GPU access in the background (or always for background OCR),
+    /// offload Vision to Apple Neural Engine first (`.neuralEngine`), falling back
+    /// to CPU only if ANE is unavailable or rejects a call.
+    private static var preferANEUntil = 0.0
+    private static var devicesChecked = false
+    private static var cachedANEDevice: MLComputeDevice?
     private static var cachedCPUDevice: MLComputeDevice?
 
-    private static func cpuDevice(for request: VNRecognizeTextRequest) -> MLComputeDevice? {
-        if let existing = lock.withLock({ cachedCPUChecked ? cachedCPUDevice : nil }) { return existing }
-        if lock.withLock({ cachedCPUChecked }) { return nil }
-        let found = (try? request.supportedComputeStageDevices)?[.main]?.first {
+    private static func resolveDevices(for request: VNRecognizeTextRequest) -> (ane: MLComputeDevice?, cpu: MLComputeDevice?) {
+        if lock.withLock({ devicesChecked }) {
+            return lock.withLock { (cachedANEDevice, cachedCPUDevice) }
+        }
+        let mainDevices = (try? request.supportedComputeStageDevices)?[.main] ?? []
+        let ane = mainDevices.first {
+            if case .neuralEngine = $0 { true } else { false }
+        }
+        let cpu = mainDevices.first {
             if case .cpu = $0 { true } else { false }
         }
         lock.withLock {
-            cachedCPUDevice = found
-            cachedCPUChecked = true
+            cachedANEDevice = ane
+            cachedCPUDevice = cpu
+            devicesChecked = true
         }
-        return found
+        return (ane, cpu)
     }
+
+    private enum ComputePreference { case ane, defaultAuto, cpu }
 
     /// Text on the picture, on this device. Nothing is sent anywhere.
     /// `fast` uses `.fast` recognition without language detection (~4-8x faster)
     /// for quick hit checks and initial target localization.
+    /// Offloads to Apple Neural Engine (`.cpuAndNeuralEngine` / `.neuralEngine`)
+    /// so background OCR avoids revoked GPU paths and keeps CPU thermal load low.
     static func read(_ image: CGImage, fast: Bool = false) -> [ScreenItem] {
-        func run(cpu: Bool) throws -> [ScreenItem] {
+        func run(_ pref: ComputePreference) throws -> [ScreenItem] {
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = fast ? .fast : .accurate
             // Names and codes matter more than dictionary words.
             request.usesLanguageCorrection = false
             request.automaticallyDetectsLanguage = !fast
-            if cpu, let chip = cpuDevice(for: request) {
-                request.setComputeDevice(chip, for: .main)
+            let devices = resolveDevices(for: request)
+            switch pref {
+            case .ane:
+                if let ane = devices.ane {
+                    request.setComputeDevice(ane, for: .main)
+                } else if let cpu = devices.cpu {
+                    request.setComputeDevice(cpu, for: .main)
+                }
+            case .cpu:
+                if let cpu = devices.cpu {
+                    request.setComputeDevice(cpu, for: .main)
+                }
+            case .defaultAuto:
+                break
             }
             try VNImageRequestHandler(cgImage: image).perform([request])
             return (request.results ?? []).compactMap { found in
@@ -58,15 +83,20 @@ enum ScreenText {
                 return ScreenItem(words: best.string, box: CGRect(x: b.minX, y: 1 - b.maxY, width: b.width, height: b.height))
             }
         }
+        // Prefer Apple Neural Engine directly: works reliably in background without
+        // GPU revocation errors and dramatically reduces CPU power/thermal load.
         let now = ProcessInfo.processInfo.systemUptime
-        let cpuFirst = lock.withLock { now < preferCPUUntil }
-        if cpuFirst {
-            return (try? run(cpu: true)) ?? []
+        let aneFirst = lock.withLock { cachedANEDevice != nil || !devicesChecked || now < preferANEUntil }
+        if aneFirst {
+            if let items = try? run(.ane) { return items }
+            lock.withLock { preferANEUntil = now + 30 }
+            if let items = try? run(.cpu) { return items }
+            return (try? run(.defaultAuto)) ?? []
         }
-        // iOS can take the graphics chip from an app that isn't in front.
-        if let items = try? run(cpu: false) { return items }
-        lock.withLock { preferCPUUntil = now + 30 }
-        return (try? run(cpu: true)) ?? []
+        if let items = try? run(.defaultAuto) { return items }
+        lock.withLock { preferANEUntil = now + 30 }
+        if let items = try? run(.ane) { return items }
+        return (try? run(.cpu)) ?? []
     }
 }
 

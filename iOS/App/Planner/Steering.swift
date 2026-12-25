@@ -21,6 +21,34 @@ enum Steer: Equatable {
     }
 }
 
+/// Whether a request still gets anywhere. One that does may take as many steps
+/// as it needs. Only a long time without any change ends it.
+struct Headway {
+    /// Far beyond any real request. It only keeps a runaway from using up a plan.
+    static let most = 400
+    private var turns = 0, idle = 0, since: Double, blindSince: Double?
+    init(at now: Double) { since = now }
+    /// Answers in a row that changed nothing.
+    var stalled: Bool { idle >= 5 }
+    /// After each answer. `moved` when a step worked and the screen changed.
+    mutating func turn(moved: Bool, at now: Double) {
+        turns += 1
+        blindSince = nil
+        if moved { idle = 0; since = now } else { idle += 1 }
+    }
+    /// There was no picture to go by. Videos and loading pages can be black for a while.
+    mutating func blind(at now: Double) { if blindSince == nil { blindSince = now } }
+    mutating func sees() { blindSince = nil }
+    /// Waiting for its owner isn't being stuck.
+    mutating func rested(at now: Double) { since = now; blindSince = nil }
+    /// Why to stop, for its owner. Nil while it is worth going on.
+    func verdict(at now: Double) -> String? {
+        if let blindSince, now - blindSince > 20 { return "I couldn’t see the screen, so I stopped." }
+        if idle >= 12, now - since > 60 { return "I got stuck on this screen, so I stopped." }
+        return turns >= Self.most ? "This went on for very long, so I stopped. Say continue and I’ll carry on." : nil
+    }
+}
+
 /// Replies are read out loud, and the shared microphone hears them too. What it
 /// hears is the reply again, word after word. An answer only shares some of them:
 /// "book the later one" isn't "Should I book the earlier or the later one?"

@@ -25,5 +25,5 @@ swiftc -swift-version 5 -parse-as-library iOS/App/{Brain,Planner/Provider,Sessio
  sed -n '/^    private func ready(_ id:UUID)/,/^    private func tick(_ id:UUID)/p' iOS/App/FlightLive.swift | sed '$d'
  echo '}'
 } > "$work/Recovery.swift"
-swiftc -swift-version 5 -parse-as-library iOS/App/{LaunchName,Channel,ControlRecovery,TypingLayout,FlightPolicy,FlightOpening,Brain,Planner/Provider,SessionNotices,ScreenPose}.swift "$work/Recovery.swift" -o "$work/recovery"
+swiftc -swift-version 5 -parse-as-library iOS/App/{LaunchName,Channel,ControlRecovery,TypingLayout,FlightPolicy,FlightOpening,Brain,Planner/Provider,SessionNotices,ScreenPose,ThermalEnvelope}.swift "$work/Recovery.swift" -o "$work/recovery"
 "$work/recovery"
