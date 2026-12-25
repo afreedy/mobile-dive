@@ -1,7 +1,7 @@
 // Offline. The engines are stand-ins, so nobody's allowance is used.
 import { Antigravity, group } from './antigravity.mjs';
 import { Claude, content, ending, isContinuation, named, reason } from './claude.mjs';
-import { Codex, servers } from './codex.mjs';
+import { Codex, newest, servers } from './codex.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { connect } from 'node:net';
@@ -474,4 +474,25 @@ test('Claude Code lists its own versions', { timeout: 10_000 }, async t => {
   const old = await new Claude({ command: makeFakeBin(dir, 'old', 'process.exit(1)') }).choices();
   assert.deepEqual(old.map(m => m.id), ['opus', 'sonnet', 'fable', 'haiku'], 'an older one still gets the short names');
   await assert.rejects(new Claude({ command: join(dir, 'missing') }).choices());
+});
+
+test('the newest Codex on the Mac is used, and an update is picked up', { timeout: 10_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'codex-newest-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const fake = (name, version) => makeFakeBin(dir, name, `
+    if (process.argv[2] === '--version') { console.log('codex-cli ${version}'); process.exit(); }
+    require('node:readline').createInterface({ input: process.stdin }).on('line', line => { const { id, method } = JSON.parse(line);
+      if (id) console.log(JSON.stringify({ id, result: method === 'model/list' ? { data: [{ model: 'v${version}', inputModalities: ['image'] }] } : {} })); });`);
+  const files = [fake('a', '0.163.0'), fake('b', '0.179.0'), fake('c', '0.99.9'), makeFakeBin(dir, 'broken', 'process.exit(1)'), join(dir, 'missing')];
+  assert.equal(newest(files).command, files[1], 'numbers, not letters, and a broken one is passed over');
+  assert.equal(newest([]).command, 'codex');
+  const codex = new Codex({ find: () => newest(files) }); t.after(() => codex.close());
+  assert.equal((await codex.choices())[0].id, 'v0.179.0');
+  const first = codex.child;
+  await codex.choices(); assert.equal(codex.child, first, 'kept while nothing changed');
+  files.push(fake('d', '1.0.0'));
+  codex.turns.set('busy', { end() {} }); await codex.choices(); assert.equal(codex.child, first, 'not in the middle of a plan');
+  codex.turns.clear();
+  assert.equal((await codex.choices())[0].id, 'v1.0.0');
+  files.push(makeFakeBin(dir, 'e', `if (process.argv[2] === '--version') console.log('codex-cli 2.0.0'); else process.exit(1);`));
+  assert.equal((await codex.choices())[0].id, 'v1.0.0', 'one that will not start gives way');
 });

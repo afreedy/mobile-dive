@@ -53,7 +53,7 @@ node Bridge/mac.mjs --copy
 
 Then open Your AI → Your Mac on the iPhone and paste. The link holds a key: treat it like a password. To pair again with a new one, delete `~/Library/Application Support/Mobile Dive/bridge.json` and restart the bridge.
 
-Each question and answer is sealed with that key (ChaCha20-Poly1305) and good once. Claude Code runs without tools, settings or saved sessions. Codex runs with its shell, web search and MCP servers off, read-only, and every permission request refused. Codex still reads your global `AGENTS.md`, because it has no switch for that, and is told to ignore it.
+Each question and answer is sealed with that key (ChaCha20-Poly1305) and good once. Claude Code runs without tools, settings or saved sessions. The bridge uses the newest Codex on the Mac, including the one inside the ChatGPT app, because an old one isn't told about new models. Codex runs with its shell, web search and MCP servers off, read-only, and every permission request refused. Codex still reads your global `AGENTS.md`, because it has no switch for that, and is told to ignore it.
 
 **Several accounts.** Your AI lists every Codex, Claude Code and Antigravity sign-in the bridge finds and marks the one in use. Pick another there. `node Bridge/accounts.mjs` lists them on the Mac, and `node Bridge/accounts.mjs add codex work` signs in to one more (also `claude` and `antigravity`, with any name). The iPhone gets their names, email addresses and plans, never a token or a folder. An account that has signed out gives an error and is never swapped for another.
 

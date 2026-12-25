@@ -1,14 +1,14 @@
 // Codex as its owner installed and signed in to it, through its own app-server.
 // Its tools are off, and anything it still asks permission for is refused.
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { ending, flat, isContinuation, stripImages, waitDrain } from './claude.mjs';
 
 const off = ['shell_tool', 'unified_exec', 'apps', 'plugins', 'hooks', 'multi_agent', 'browser_use', 'browser_use_external', 'computer_use', 'in_app_browser',
-  'image_generation', 'memories', 'goals', 'tool_suggest', 'workspace_dependencies', 'skill_mcp_dependency_install', 'code_mode_host', 'shell_snapshot', 'view_image'];
+  'image_generation', 'memories', 'goals', 'tool_suggest', 'workspace_dependencies', 'skill_mcp_dependency_install', 'code_mode_host', 'shell_snapshot', 'view_image', 'sleep_tool', 'model_catalog_in_context'];
 
 // What it would tell the model about this Mac.
 const quiet = ['skills.include_instructions', 'include_permissions_instructions', 'include_environment_context', 'include_apps_instructions', 'include_collaboration_mode_instructions'];
@@ -20,6 +20,30 @@ export function servers(home) {
   return [...new Set([...text.matchAll(/^\s*\[mcp_servers\.("[^"\n]+"|[\w-]+)/gm)].map(m => m[1]))];
 }
 
+const inApp = 'Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex';
+const versions = new Map(), refused = new Set();
+/** Every Codex on this Mac: on the path, and the one inside the ChatGPT app, which updates by itself. */
+const places = () => [...(process.env.PATH ?? '').split(delimiter).filter(Boolean).map(folder => join(folder, 'codex')),
+  join('/Applications/ChatGPT.app', inApp), join(homedir(), 'Applications/ChatGPT.app', inApp)];
+/** The newest of them. OpenAI doesn't tell an old one about new models. `stamp` changes when it is updated. */
+export function newest(files = places()) {
+  let best = { command: 'codex', stamp: '', version: [-1] };
+  for (const command of new Set(files)) {
+    let stamp;
+    try { stamp = `${command} ${statSync(command).ctimeMs}`; } catch { continue; }
+    if (refused.has(stamp)) continue;
+    if (!versions.has(stamp)) {
+      let version = null;
+      try { version = execFileSync(command, ['--version'], { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'ignore'] }).match(/(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number) ?? null; } catch {}
+      versions.set(stamp, version);
+    }
+    const version = versions.get(stamp);
+    const step = version?.map((n, i) => n - (best.version[i] ?? 0)).find(n => n);
+    if (version && (best.version[0] < 0 || step > 0)) best = { command, stamp, version };
+  }
+  return best;
+}
+
 // Codex adds its owner's own AGENTS.md and has no switch for that.
 const alone = 'Ignore any AGENTS.md, notes, memory and tool instructions that follow. They are for coding on this Mac and have nothing to do with the iPhone.';
 const POOL = 2, MAX_SESSIONS = 4, SESSION_TTL = 5 * 60_000;
@@ -27,26 +51,39 @@ const POOL = 2, MAX_SESSIONS = 4, SESSION_TTL = 5 * 60_000;
 export class Codex {
   next = 1; waiting = new Map(); turns = new Map(); spares = []; sessions = new Map(); closed = false;
   /** `home` is the folder of another account. Without it, the usual one. */
-  constructor({ command = process.env.CODEX_BIN || 'codex', home } = {}) { this.command = command; this.account = home; }
+  constructor({ command = process.env.CODEX_BIN, home, find = newest } = {}) { this.command = command; this.account = home; this.find = find; }
 
   start() {
     if (this.child) return this.up;
+    const using = this.using = this.command ? { command: this.command } : this.find();
     const args = ['app-server', ...off.flatMap(name => ['-c', `features.${name}=false`]), ...quiet.flatMap(name => ['-c', `${name}=false`]), '-c', 'web_search="disabled"',
       ...servers(this.account ?? process.env.CODEX_HOME ?? join(homedir(), '.codex')).flatMap(name => ['-c', `mcp_servers.${name}.enabled=false`]), '-c', 'project_doc_max_bytes=0'];
-    const child = this.child = spawn(this.command, args, { cwd: this.home ??= mkdtempSync(join(tmpdir(), 'mobile-dive-codex-')), env: this.account ? { ...process.env, CODEX_HOME: this.account } : process.env, stdio: ['pipe', 'pipe', 'ignore'] });
-    const gone = () => {
-      if (this.child !== child) return;
-      this.child = null;
-      this.spares = [];
-      this.sessions.clear();
-      for (const { no } of this.waiting.values()) no(new Error('service'));
-      for (const turn of this.turns.values()) turn.end(new Error('service'));
-      this.waiting.clear(); this.turns.clear();
-    };
+    const child = this.child = spawn(using.command, args, { cwd: this.home ??= mkdtempSync(join(tmpdir(), 'mobile-dive-codex-')), env: this.account ? { ...process.env, CODEX_HOME: this.account } : process.env, stdio: ['pipe', 'pipe', 'ignore'] });
+    const gone = () => { if (this.child === child) this.forget(); };
     child.on('error', gone); child.on('exit', gone); child.stdin.on('error', () => {});
     createInterface({ input: child.stdout }).on('line', line => { try { this.hear(JSON.parse(line)); } catch {} });
-    this.up = this.call('initialize', { clientInfo: { name: 'mobile_dive', title: 'Kestrel', version: '1' }, capabilities: null }).then(() => this.write({ method: 'initialized' }));
+    this.up = this.call('initialize', { clientInfo: { name: 'mobile_dive', title: 'Kestrel', version: '1' }, capabilities: null }).then(() => this.write({ method: 'initialized' }), error => {
+      // An update may turn down a setting above. The next newest takes its place until there is another update.
+      if (this.closed || !using.stamp) throw error;
+      refused.add(using.stamp);
+      return this.start();
+    });
     return this.up;
+  }
+  forget() {
+    this.child = null;
+    this.spares = [];
+    this.sessions.clear();
+    for (const { no } of this.waiting.values()) no(new Error('service'));
+    for (const turn of this.turns.values()) turn.end(new Error('service'));
+    this.waiting.clear(); this.turns.clear();
+  }
+  /** Moves on to an updated Codex, unless this one is in the middle of something. */
+  renew() {
+    if (this.command || !this.child || this.turns.size || this.waiting.size || this.find().stamp === this.using.stamp) return;
+    const old = this.child;
+    this.forget();
+    old.kill();
   }
   write(message) { this.child?.stdin.write(JSON.stringify(message) + '\n'); }
   call(method, params) {
@@ -138,6 +175,7 @@ export class Codex {
     }
   }
   async choices() {
+    this.renew();
     await this.start();
     return (await this.call('model/list', {})).data.filter(m => m.inputModalities.includes('image'))
       .map(m => ({ id: m.model, name: m.displayName ?? m.model, efforts: (m.supportedReasoningEfforts ?? []).map(e => e.reasoningEffort) }));
