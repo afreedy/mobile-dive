@@ -73,7 +73,9 @@ import os
     private static var output: String {
         let session = AVAudioSession.sharedInstance()
         let kinds = session.currentRoute.outputs.map(\.portType.rawValue).joined(separator: "+")
-        return "\(kinds.isEmpty ? "no output" : kinds) at \(Int(session.sampleRate)) Hz"
+        let kind = session.category.rawValue.replacingOccurrences(of: "AVAudioSessionCategory", with: "")
+        let mode = session.mode.rawValue.replacingOccurrences(of: "AVAudioSessionMode", with: "")
+        return "\(kinds.isEmpty ? "no output" : kinds) at \(Int(session.sampleRate)) Hz \(kind)/\(mode) volume \(Int(session.outputVolume * 100))"
     }
 
     /// Called when playback becomes available and again after interruptions.
@@ -231,6 +233,7 @@ import os
             // The room still echoes for a moment.
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             feedRef.withLock { $0 = false }
+            microphone.clearReference()
             voiced = ""
             track = []
             heard.withLock { $0.samples = 0 }

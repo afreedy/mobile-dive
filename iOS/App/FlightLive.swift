@@ -91,6 +91,8 @@ import AVFAudio
     private var recoveryCount=0
     private var retiredReads=[String:Int]()
     private var frames=0, rejected=0, taps=0, switches=0
+    /// Why a step didn't reach the phone, in fixed words, for the report.
+    private var refusals=[String:Int]()
     private var latencies=[Int]()
     private var now:TimeInterval {ProcessInfo.processInfo.systemUptime}
     private var app:UIApplication {UIApplication.shared}
@@ -245,6 +247,7 @@ import AVFAudio
         let times=latencies.sorted()
         let readFailures=retiredReads.merging(driver?.readFailures ?? [:],uniquingKeysWith:+)
         let report:[String:Any]=["lookups":readFailures,"reconnections":recoveryCount,"commands":session?.counters ?? [:],"phase":code,"events":events,"taps":taps,"navigation":switches,
+            "times":(session as? PlanCall)?.timings.suffix(60).map{$0} ?? [],"refused":refusals,
             "frames":frames,"mic":session?.voice.deliveredFrames ?? 0,"dropped":session?.voice.droppedFrames ?? 0,
             "rejected":rejected,"seconds":activeSeconds,"views":Int(revision),
             "medianTapMS":times.isEmpty ? 0:times[times.count/2],"updated":Int(Date().timeIntervalSince1970)]
@@ -288,7 +291,7 @@ import AVFAudio
         path.mark(prepare ? "prepare" : (test ? "check":"start"))
         phase = .waking;status="Starting the local connection…";fault=nil;lastAnswer=nil;heard=nil;dive=DiveLog()
         retiredReads.removeAll();recoveryCount=0
-        pending=false;taps=0;events=0;switches=0;frames=0;rejected=0;latencies=[];activeSeconds=0
+        pending=false;taps=0;events=0;switches=0;frames=0;rejected=0;refusals=[:];latencies=[];activeSeconds=0
         ask=nil;stranger=nil;stuck=false;spoken=0;rejoins=0;lastApp=nil;outside=0
         launched=now;started=0;lastContext=0;arriving=0;tapped=0;lastAudit=0;revision=0;pid=0
         audit("opening")
@@ -974,17 +977,18 @@ import AVFAudio
         // An app too busy to say it is in front holds up the taps. Leaving it is
         // safe wherever the phone is, and often the only way on.
         func open()->Bool {command.navigation ? mediaReady(id):ready(id)}
+        func refuse(_ why:String)->Bool {rejected+=1;refusals[why,default:0]+=1;return false}
         guard open(),!pending,FlightPolicy.supports(command),let driver,let capture,
-              let frame=capture.latestFrame,let service=session,service.alive else {rejected+=1;return false}
+              let frame=capture.latestFrame,let service=session,service.alive else {return refuse("not ready or busy")}
         pending=true
         defer {if self.ticket==id {pending=false}}
         let origin=now,view=revision
-        guard ScreenFrame.hasContrast(frame) else {rejected+=1;return false}
+        guard ScreenFrame.hasContrast(frame) else {return refuse("black screen")}
         let requested:String?
         if case let .open(name)=command {
             requested=await driver.resolve(name)
             try check(id)
-            guard requested != nil else {rejected+=1;return false}
+            guard requested != nil else {return refuse("no such app")}
         } else {requested=nil}
         if command.types,now<tapped+0.2 {
             // A web page takes a moment to focus the field that was tapped.
@@ -996,11 +1000,11 @@ import AVFAudio
         // began a new revision, and this command belongs to the old one. Asking
         // again here cost up to 0.95 s in front of a tap on a heavy web page.
         let deadline=origin+(command.navigation ? 4.5:1.55)
-        guard now<deadline,open(),revision==view,service.alive else {rejected+=1;return false}
+        guard now<deadline,open(),revision==view,service.alive else {return refuse("screen changed")}
         if command.navigation {arriving=deadline}
         let sent=await driver.issue(command,app:requested,before:deadline)
         try check(id)
-        guard sent == .sent else {arriving=0;rejected+=1;return false}
+        guard sent == .sent else {arriving=0;return refuse("not sent")}
         events+=1
         switch command {
         case .tap:tapped=now;taps+=1;latencies.append(Int(1000*(now-origin)))
@@ -1375,10 +1379,22 @@ final class MicRoute:@unchecked Sendable {
     private var speaking=false,muted=false
     /// Mean square levels: the room before the voice, and while it speaks.
     private var room=0.0,heard=0.0,count=0.0
+    /// How bright the voice was made and how it came back. A muffled output loses its upper half.
+    private var made=(edge:0.0,power:0.0),back=(edge:0.0,power:0.0)
+    private static func edges<S:Sequence>(_ samples:S,_ read:(S.Element)->Double)->(edge:Double,power:Double) {
+        var last=0.0,edge=0.0,power=0.0,first=true
+        for sample in samples {
+            let x=read(sample)
+            if !first {edge+=(x-last)*(x-last)}
+            first=false;last=x;power+=x*x
+        }
+        return (edge,power)
+    }
     func use(_ next:any VoiceInput){lock.withLock{input=next}}
     /// Feed speaker TTS samples into the active voice input's AEC reference buffer.
     func reference(_ samples:[Float],sampleRate:Double){
-        let target=lock.withLock{input}
+        let part=Self.edges(samples){Double($0)}
+        let target=lock.withLock{made.edge+=part.edge;made.power+=part.power;return input}
         target?.pushPlaybackReference(samples,sampleRate:sampleRate)
     }
     func clearReference(){
@@ -1387,7 +1403,7 @@ final class MicRoute:@unchecked Sendable {
     }
     /// Kestrel is about to speak. Muted, the call gets silence, not a gap.
     func speaking(muted:Bool){lock.withLock{
-        if !speaking {heard=0;count=0}
+        if !speaking {heard=0;count=0;made=(0,0);back=(0,0)}
         speaking=true;self.muted=muted
     }}
     /// It has finished. Says how loud the voice came back.
@@ -1395,16 +1411,14 @@ final class MicRoute:@unchecked Sendable {
         lock.withLock {
             speaking=false;muted=false
             func level(_ power:Double)->Int {Int((10*log10(max(power,1e-9))).rounded())}
-            return "heard \(level(count>0 ? heard/count:0)) dB, room \(level(room)) dB"
+            return "heard \(level(count>0 ? heard/count:0)) dB, room \(level(room)) dB, tone \(level(back.edge/max(back.power,1e-9))) of \(level(made.edge/max(made.power,1e-9)))"
         }
     }
     func push(_ data:Data){
-        let power=data.withUnsafeBytes { bytes in
-            let samples=bytes.bindMemory(to:Int16.self)
-            return samples.reduce(0.0){let x=Double($1)/32768;return $0+x*x}/Double(max(1,samples.count))
-        }
+        let part=data.withUnsafeBytes { bytes in Self.edges(bytes.bindMemory(to:Int16.self)){Double($0)/32768} }
+        let power=part.power/Double(max(1,data.count/2))
         let (target,silent)=lock.withLock { ()->((any VoiceInput)?,Bool) in
-            if speaking {heard+=power;count+=1} else {room=room==0 ? power:room*0.98+power*0.02}
+            if speaking {heard+=power;count+=1;back.edge+=part.edge;back.power+=part.power} else {room=room==0 ? power:room*0.98+power*0.02}
             return (input,muted)
         }
         target?.pushPCM(silent ? Data(count:data.count):data)

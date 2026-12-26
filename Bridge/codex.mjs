@@ -57,6 +57,9 @@ export function newest(files = places()) {
 const alone = 'Ignore any AGENTS.md, notes, memory and tool instructions that follow. They are for coding on this Mac and have nothing to do with the iPhone.';
 const POOL = 2, MAX_SESSIONS = 4, SESSION_TTL = 5 * 60_000;
 
+/** Models worth Codex's Fast tier: first step about a third sooner, for more of the allowance. Luna gained nothing. */
+const quick = /-(sol|astra)$/;
+
 export class Codex {
   next = 1; waiting = new Map(); turns = new Map(); spares = []; sessions = new Map(); closed = false;
   /** `home` is the folder of another account. Without it, the usual one. */
@@ -140,7 +143,8 @@ export class Codex {
   }
   async newThread(model, rules) {
     await this.start();
-    const { thread } = await this.call('thread/start', {
+    const start = tier => this.call('thread/start', {
+      ...tier,
       model: model === 'default' ? null : model,
       cwd: this.home,
       approvalPolicy: 'never',
@@ -148,6 +152,8 @@ export class Codex {
       ephemeral: true,
       baseInstructions: rules + '\n\n' + alone,
     });
+    // An account or an older Codex may turn Fast down. The usual speed is still an answer.
+    const { thread } = quick.test(model) ? await start({ serviceTier: 'priority' }).catch(() => start()) : await start();
     return thread.id;
   }
   refill(model, rules) {

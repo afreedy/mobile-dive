@@ -477,7 +477,7 @@ final class TestSession {
         return Array(channel!.messages.joined())
     }
     var onAnswer:((String)->Void)?
-    var rejected=0,taps=0,events=0,switches=0,latencies=[Int]()
+    var rejected=0,taps=0,events=0,switches=0,latencies=[Int](),refusals=[String:Int]()
     func check(_ id:UUID)throws {precondition(id==ticket)}
     /// The controls are being repaired. The screen still arrives.
     var repairing=false

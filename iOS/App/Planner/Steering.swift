@@ -54,9 +54,11 @@ struct Headway {
 /// "book the later one" isn't "Should I book the earlier or the later one?"
 struct Echo {
     private let reply: [String]
-    private let until: Double
+    private let until: Double, silent: Double
     init(_ text: String, at now: Double) {
         reply = Steer.words(text)
+        // A voice needs about 0.4 s for a word. What it heard is written down a moment later.
+        silent = now + 1.2 + 0.45 * Double(reply.count)
         until = now + 3.5 + 0.5 * Double(reply.count)
     }
     func over(at now: Double) -> Bool { now > until }
@@ -83,6 +85,40 @@ struct Echo {
             row = next
         }
         return row[reply.count]
+    }
+    /// A word or two of the reply, while it is still being read out. After that the
+    /// same words can be an answer to it.
+    func murmurs(_ heard: String, at now: Double) -> Bool {
+        let heard = Steer.words(heard)
+        guard now < silent, !heard.isEmpty, heard.count < 3, heard.count <= reply.count, Steer.read(heard.joined(separator: " ")) == nil else { return false }
+        return (0...(reply.count - heard.count)).contains { Array(reply[$0..<($0 + heard.count)]) == heard }
+    }
+    /// What its owner said right behind the reply, when both were written down as
+    /// one sentence. Nil when there is no reply in front of it, or nothing behind.
+    func after(_ heard: String) -> String? {
+        guard reply.count >= 2 else { return nil }
+        // Like `Steer.words`, with where each word ends.
+        var words = [String](), ends = [String.Index](), word = ""
+        for index in heard.indices + [heard.endIndex] {
+            let letter = index < heard.endIndex ? heard[index] : " "
+            if letter.isLetter || letter.isNumber { word += letter.lowercased(); continue }
+            if letter == "'" || letter == "’" { continue }
+            if !word.isEmpty { words.append(word); ends.append(index); word = "" }
+        }
+        guard words.count > 2 else { return nil }
+        for cut in 2..<words.count where words[cut - 2] == reply[reply.count - 2] && words[cut - 1] == reply[reply.count - 1] {
+            let front = Array(words[..<cut])
+            guard Double(inOrder(front)) >= Double(front.count) * 0.7 else { continue }
+            return String(heard[ends[cut - 1]...].drop { !$0.isLetter && !$0.isNumber })
+        }
+        // Its owner spoke over the last words, so those are missing.
+        for start in reply.indices {
+            let run = zip(reply[start...], words).prefix { $0 == $1 }.count
+            if run >= 3, run >= 5 || run * 3 >= reply.count * 2, words.count - run >= 3 {
+                return String(heard[ends[run - 1]...].drop { !$0.isLetter && !$0.isNumber })
+            }
+        }
+        return nil
     }
     /// Whether its owner talks over the reply. What was heard grows with a long
     /// reply, and so do the misheard words in it. Only the newest ones count.

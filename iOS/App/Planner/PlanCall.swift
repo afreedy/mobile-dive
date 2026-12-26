@@ -200,9 +200,12 @@ import Foundation
     private var interimSteered: (steer: Steer, at: Double)?
 
     private func listen(_ heard: LocalEars.Words) {
-        let words = heard.text
-        guard words.contains(where: { $0.isLetter || $0.isNumber }) else { return }
         spoken.removeAll { $0.over(at: now) }
+        // Said right behind an answer, both can be written down as one sentence.
+        let behind = spoken.lazy.compactMap { $0.after(heard.text) }.first
+        if behind != nil, heard.final { counters["behindEcho", default: 0] += 1 }
+        let words = behind ?? heard.text
+        guard words.contains(where: { $0.isLetter || $0.isNumber }) else { return }
         if work == nil, !spoken.isEmpty, spoken.allSatisfy({ $0.stopped(by: words) }) {
             // The reply stays known, as the rest of it can still be written down.
             onBargeIn?()
@@ -277,7 +280,7 @@ import Foundation
     private var spoken = [Echo]()
     private func echoes(_ heard: String, interim: Bool = false) -> Bool {
         spoken.removeAll { $0.over(at: now) }
-        return spoken.contains { interim ? $0.matchesInterim(heard) : $0.matches(heard) }
+        return spoken.contains { interim ? $0.matchesInterim(heard) : $0.matches(heard) || $0.murmurs(heard, at: now) }
     }
 
     // MARK: Steering

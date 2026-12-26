@@ -353,6 +353,11 @@ private func item(_ words: String, _ y: Double, x: Double = 0.1, w: Double = 0.4
         check(longReply.matches("I checked your colander and you have free meetings tomorrow"), "a misheard echo is still an echo")
         check(!longReply.interrupted(by: "I checked your colander and you have free meetings tomorrow"), "and doesn't cut the answer off")
         check(longReply.interrupted(by: "open Spotify and play something") && !longReply.interrupted(by: "you have three"), "its owner does")
+        check(said.after("Dark mode is on. Now open Maps") == "Now open Maps" && longReply.after("I checked your colander and you have three meetings tomorrow, what's the first?") == "what's the first?", "a follow-up behind the answer is kept")
+        let paris = Echo("The capital of France is Paris.", at: 10)
+        check(paris.murmurs("the capital", at: 11) && paris.murmurs("Paris", at: 13) && !paris.murmurs("Paris", at: 16) && !paris.murmurs("stop", at: 11) && !paris.murmurs("the weather", at: 11), "a word or two of its own voice isn't a request")
+        check(Echo("Yes, Paris is the capital of France.", at: 10).after("Paris is the capital of tell me one short fact about birds") == "tell me one short fact about birds", "also when the end of the answer was talked over")
+        check(said.after("dark mode is on") == nil && said.after("turn dark mode off again") == nil && said.after("which lamp is on the table") == nil, "and nothing else is cut")
         check(longReply.stopped(by: "I checked your calendar and stop") && !longReply.stopped(by: "I checked your calendar") && !Echo("I will stop there.", at: 0).stopped(by: "I will stop"), "stop is heard over an answer")
         check(!longReply.matchesInterim("stop") && !longReply.matchesInterim("wait") && !longReply.matchesInterim("open Spotify right now please"), "steering and distinct user utterances pass")
 
@@ -403,9 +408,10 @@ private func item(_ words: String, _ y: Double, x: Double = 0.1, w: Double = 0.4
         var sem = EarsEnd()
         sem.begin(at: 50)
         check(sem.nextWakeDelay(quiet: 40, written: 40, now: 51) == nil, "zero wakeups during silence")
-        check(EarsEnd.classify("stop") == .immediateCommand && EarsEnd.classify("open maps") == .immediateCommand && EarsEnd.classify("turn on dark mode") == .immediateCommand, "immediate command classification")
+        check(EarsEnd.classify("stop") == .immediateCommand && EarsEnd.classify("open maps") == .shortCommand && EarsEnd.classify("turn on dark mode") == .shortCommand, "short command classification")
         check(EarsEnd.classify("open") == .incomplete && EarsEnd.classify("search for") == .incomplete, "incomplete clause classification")
-        check(!sem.ends(quiet: 52, now: 52.10, text: "open maps") && sem.ends(quiet: 52, now: 52.18, text: "open maps"), "immediate command finalizes at ~160ms")
+        check(!sem.ends(quiet: 52, now: 52.10, text: "stop") && sem.ends(quiet: 52, now: 52.18, text: "stop"), "stop finalizes at ~160ms")
+        check(!sem.ends(quiet: 52, now: 52.4, text: "open my notes") && sem.ends(quiet: 52, now: 52.52, text: "open my notes"), "a short command may still go on")
     }
 
     static func thermalAndVoiceGate() {
@@ -452,6 +458,13 @@ private func item(_ words: String, _ y: Double, x: Double = 0.1, w: Double = 0.4
         for i in 0..<320 { bargeFrame[i] = 0.4 * ref[ref.count - 320 - 480 + i] + 0.65 * sin(Float(i) * 0.41) }
         let bargeRes = aec.processMic(&bargeFrame, at: 100.18)
         check(bargeRes.active && bargeRes.doubleTalk, "near-end user speech triggers immediate double-talk barge-in")
+
+        // Played in many small pieces, the end of the answer is still the end.
+        let ended = EchoCanceller()
+        for piece in 0..<34 { ended.pushReference(Array(ref.prefix(1600)), sampleRate: 16_000, at: 200 + Double(piece) * 0.1) }
+        var follow = [Float](repeating: 0, count: 320)
+        for i in 0..<320 { follow[i] = 0.02 * sin(Float(i) * 0.25) }
+        check(ended.processMic(&follow, at: 203.6).active && !ended.processMic(&follow, at: 203.9).active, "its owner is heard again right after an answer")
 
         // 4. Deterministic sorted JSON serialization preserves byte-identical prefix caching.
         let t = ModelTurn(rules: "R", messages: [

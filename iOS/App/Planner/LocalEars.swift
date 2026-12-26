@@ -8,6 +8,8 @@ struct EarsEnd {
     enum Completeness: Equatable, Sendable {
         /// Short steering or complete single-shot commands ("stop", "open maps", "turn on dark mode").
         case immediateCommand
+        /// A short command that is whole, but that often goes on: "open Notes … and find".
+        case shortCommand
         /// Syntactically complete sentence or question.
         case complete
         /// Unclassified / empty text (fallback baseline timings).
@@ -61,13 +63,13 @@ struct EarsEnd {
         // Complete short verb + object commands ("open maps", "tap general", "turn on dark mode").
         if let first = core.first {
             if ["open", "launch", "tap", "click", "press", "select"].contains(first), (2...3).contains(core.count) {
-                return .immediateCommand
+                return .shortCommand
             }
             if core.count >= 3 && core.count <= 5,
                (joined.hasPrefix("turn on ") || joined.hasPrefix("turn off ") ||
                 joined.hasPrefix("switch on ") || joined.hasPrefix("switch off ") ||
                 joined.hasPrefix("enable ") || joined.hasPrefix("disable ")) {
-                return .immediateCommand
+                return .shortCommand
             }
         }
         // Terminal punctuation or complete multi-word questions/statements.
@@ -87,10 +89,12 @@ struct EarsEnd {
         switch Self.classify(text) {
         case .immediateCommand:
             return (quietGap: 0.16, settleGap: 0.07, writtenGap: 0.55, pauseQuiet: 0.08, pauseWritten: 0.16)
+        case .shortCommand:
+            return (quietGap: 0.50, settleGap: 0.07, writtenGap: 0.75, pauseQuiet: 0.08, pauseWritten: 0.16)
         case .complete:
-            return (quietGap: 0.22, settleGap: 0.10, writtenGap: 0.75, pauseQuiet: 0.10, pauseWritten: 0.20)
+            return (quietGap: 0.55, settleGap: 0.10, writtenGap: 0.75, pauseQuiet: 0.10, pauseWritten: 0.20)
         case .neutral:
-            return (quietGap: 0.33, settleGap: 0.14, writtenGap: 1.05, pauseQuiet: 0.12, pauseWritten: 0.25)
+            return (quietGap: 0.45, settleGap: 0.14, writtenGap: 1.05, pauseQuiet: 0.12, pauseWritten: 0.25)
         case .incomplete:
             return (quietGap: 0.90, settleGap: 0.16, writtenGap: 1.65, pauseQuiet: 0.30, pauseWritten: 0.55)
         }
@@ -212,7 +216,7 @@ final class LocalEars: @unchecked Sendable {
     private let source = LocalEars.sharedSource
     private var work = [Task<Void, Never>]()
     // Guarded by `lock`.
-    private var fed = 0.0, written = 0.0, speechLoud = 0.0, settled = "", moving = "", ended = false
+    private var fed = 0.0, written = 0.0, speechLoud = 0.0, settled = "", moving = "", ended = false, finishing = false
     private var settleWaiter: CheckedContinuation<Void, Never>?
     private var endpointWaiter: CheckedContinuation<Void, Never>?
     private var endpointPending = false
@@ -384,6 +388,8 @@ final class LocalEars: @unchecked Sendable {
         })
         return words
     }
+    /// Loud frames in a row. Only touched where the microphone comes in.
+    private var voiced = 0
     /// Only touched by the task above.
     private var held = false, hinted = ""
 
@@ -469,10 +475,11 @@ final class LocalEars: @unchecked Sendable {
     }
     /// Has everything heard until now written down, and reads it.
     private func read() async -> String {
-        let time = lock.withLock { fed }
+        let time = lock.withLock { finishing = true; return fed }
         if time > 0 {
             try? await analyzer?.finalize(through: CMTime(seconds: time, preferredTimescale: 16_000))
         }
+        lock.withLock { finishing = false }
         // If finalization hasn't already delivered the final result, wake as soon as it arrives.
         await waitForSettled()
         return lock.withLock { (settled + moving).trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -538,7 +545,10 @@ final class LocalEars: @unchecked Sendable {
         // 2. Lightweight VAD with 300 ms pre-roll ring buffer.
         let hasPendingText = lock.withLock { !settled.isEmpty || !moving.isEmpty }
         let (decision, speechDetected) = vad.process(pcm16: effectivePCM, aec: aecResult, forceOpen: false)
-        if speechDetected {
+        // A noisy room is loud for a frame now and then. Only a voice stays loud, and
+        // counting those frames kept a finished request waiting for over a second.
+        voiced = speechDetected ? voiced + 1 : 0
+        if voiced >= 3 {
             lock.withLock { speechLoud = now }
             signalEndpoint()
         } else if hasPendingText, case .drop = decision {
@@ -548,7 +558,9 @@ final class LocalEars: @unchecked Sendable {
 
         switch decision {
         case .drop:
-            return
+            // It only finishes a sentence while more sound comes in. Without any, a
+            // request waited until its owner spoke again.
+            if lock.withLock({ finishing }) { feedAnalyzer(effectivePCM) }
         case .flush(let frames):
             for chunk in frames { feedAnalyzer(chunk) }
             signalEndpoint()

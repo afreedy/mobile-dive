@@ -403,6 +403,23 @@ test('an answer ends with the step the phone stops at', () => {
   const next = [{ owner: true, text: 'a' }, { owner: false, text: plan }, { owner: true, text: 'b' }];
   assert.ok(isContinuation([{ owner: true, text: 'a' }], 'Sure:\n' + plan, next), 'a sentence around the steps is not kept by the phone');
 });
+test('Codex plans on the Fast tier with Sol and Astra, and at the usual speed if that is turned down', { timeout: 10_000 }, async t => {
+  const asked = [];
+  const codex = new Codex(); t.after(() => codex.close());
+  codex.start = async () => {};
+  let refuse = false;
+  codex.call = async (method, params) => {
+    asked.push(params.serviceTier);
+    if (refuse && params.serviceTier) throw new Error('service');
+    return { thread: { id: 'th' } };
+  };
+  await codex.newThread('gpt-6.3-astra', 'R'); await codex.newThread('gpt-6.2-sol', 'R'); await codex.newThread('gpt-6-luna', 'R');
+  assert.deepEqual(asked.splice(0), ['priority', 'priority', undefined]);
+  refuse = true;
+  assert.equal(await codex.newThread('gpt-6.2-sol', 'R'), 'th');
+  assert.deepEqual(asked, ['priority', undefined]);
+});
+
 test('Codex runs without the tool servers of its owner', t => {
   const dir = mkdtempSync(join(tmpdir(), 'codex-home-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

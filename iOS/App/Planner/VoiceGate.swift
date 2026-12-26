@@ -15,6 +15,8 @@ final class EchoCanceller: @unchecked Sendable {
         var refRing = [Float](repeating: 0, count: EchoCanceller.ringCapacity)
         var refWrite = 0
         var refCount = 0
+        /// When the sound handed over so far has been played, and when its echo has died down.
+        var refPlayedAt = 0.0
         var refActiveUntil = 0.0
         var weights = [Float](repeating: 0, count: EchoCanceller.filterTaps)
         var estimatedLag = 480 // 30 ms default acoustic delay
@@ -72,14 +74,20 @@ final class EchoCanceller: @unchecked Sendable {
             }
             s.refCount = min(Self.ringCapacity, s.refCount + resampled.count)
             // Keep echo tail window slightly past scheduled audio end for room reverberation.
-            s.refActiveUntil = max(s.refActiveUntil, now) + duration + 0.35
+            // Counted once, after the last piece. Added to every piece, it kept the owner
+            // unheard for many seconds after each reply.
+            s.refPlayedAt = max(s.refPlayedAt, now) + duration
+            s.refActiveUntil = s.refPlayedAt + 0.35
         }
     }
 
     /// Reset reference state when playback stops or barge-in cuts off TTS.
     func clearReference() {
         lock.withLock { s in
+            s.refPlayedAt = 0
             s.refActiveUntil = 0
+            s.refCount = 0
+            s.refEnergySmooth = 0
             s.lagLocked = false
             s.lagChecks = 0
             s.doubleTalkStreak = 0
