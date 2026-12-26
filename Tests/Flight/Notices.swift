@@ -33,6 +33,9 @@ import Foundation
         precondition(got.count == 5)
         notices.asked(); notices.answer("Done", whole: true)
         precondition(got.count == 6)
+        let long = String(repeating: "All of it is read out. ", count: 60).trimmingCharacters(in: .whitespaces)
+        notices.asked(); notices.answer(long, whole: true)
+        precondition(got.last == .answer(long))
         print("Passed answer coalescing, issue suppression, recovery, hangup and interruption checks")
     }
 }

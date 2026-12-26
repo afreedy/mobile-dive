@@ -123,7 +123,7 @@ import AVFAudio
         desk.onChoice={ [weak self] id,yes in self?.choose(id,yes) }
         desk.onReply={ [weak self] words in self?.reply(words) }
         voice.onSpoken={ [weak self] note in
-            guard let self,self.spoken<12 else {return}
+            guard let self,self.spoken<24 else {return}
             self.spoken+=1
             self.link?.mark("spoke",note:note)
         }
@@ -710,7 +710,7 @@ import AVFAudio
         }
         (service as? PlanCall)?.onBargeIn={ [weak self] in
             guard let self,self.ticket==id else {return}
-            self.voice.stop()
+            self.voice.stop("you spoke")
         }
         service.valid={ [weak self] in self?.videoReady(id)==true }
         service.clear={ [weak self] in self?.videoReady(id)==true && self?.recovery.paused == false }

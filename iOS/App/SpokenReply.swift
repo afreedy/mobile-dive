@@ -19,8 +19,25 @@ import os
     private static let sound = AVAudioFormat(standardFormatWithSampleRate: 24_000, channels: 1)!
     /// Thread-safe gate telling the real-time mixer tap whether to feed AEC reference audio.
     private let feedRef = OSAllocatedUnfairLock(initialState: false)
-    /// When the better voice's last sound ends.
-    private var until = 0.0
+    /// The better voice's sound for this answer, and how much of it was really
+    /// heard. A clock can't tell: iOS may stop the engine at any time.
+    private var track = [Float]()
+    private struct Heard {
+        var run = 0, samples = 0
+        /// Since when sound has been playing without a gap, and what was heard before.
+        var since = 0.0, before = 0
+        /// An engine that stops reports all it still held as played. Nothing plays
+        /// faster than time passes, so that doesn't count.
+        mutating func add(_ count: Int, at now: Double) {
+            if samples + count <= before + Int((now - since) * 24_000) { samples += count }
+        }
+        mutating func start(at now: Double) { since = now; before = samples }
+    }
+    private let heard = OSAllocatedUnfairLock(initialState: Heard())
+    private var played: Int { min(track.count, heard.withLock { $0.samples }) }
+    private var began = 0.0
+    private var restarts = 0
+    private var changes: NSObjectProtocol?
     /// What has been handed to a voice since the last silence.
     private var voiced = ""
     /// Seconds and sound levels, for the report. Never the words.
@@ -45,7 +62,7 @@ import os
     private var now: Double { ProcessInfo.processInfo.systemUptime }
     /// An answer is being read out. Never longer than any voice needs.
     var talking: Bool { !voiced.isEmpty }
-    private var speaking: Bool { synthesizer.isSpeaking || now < until }
+    private var speaking: Bool { synthesizer.isSpeaking || played < track.count }
     /// Nothing leaks back into the microphone from these.
     private static var inEar: Bool {
         let outputs = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType)
@@ -64,10 +81,7 @@ import os
         guard !systemSpeech, SpeechChoice.aloud,
               engine?.isRunning != true || player?.isPlaying != true else { return }
         // A stopped engine can restart and still play nothing. Use a new one.
-        engine?.mainMixerNode.removeTap(onBus: 0)
-        engine?.stop()
-        engine = nil
-        player = nil
+        silence()
         let engine = AVAudioEngine(), player = AVAudioPlayerNode()
         engine.attach(player)
         do {
@@ -101,29 +115,55 @@ import os
         }
         self.engine = engine
         self.player = player
+        // Another output or sample rate stops the engine, often in the middle of an answer.
+        changes = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self, weak engine] _ in
+            Task { @MainActor in
+                guard let self, let engine, self.engine === engine else { return }
+                self.renew()
+            }
+        }
         BetterVoice.shared.warm()
+        // What wasn't heard yet of the answer goes on here.
+        let rest = Array(track[played...])
+        if !rest.isEmpty {
+            let from = now
+            heard.withLock { $0.start(at: from) }
+            schedule(rest)
+        }
     }
-    /// The call is over.
-    func finish() {
-        stop()
+    /// Lets go of the engine. Sounds it still held don't count as heard.
+    private func silence() {
+        let kept = played
+        heard.withLock { $0.run += 1; $0.samples = kept }
+        if let changes { NotificationCenter.default.removeObserver(changes) }
+        changes = nil
         engine?.mainMixerNode.removeTap(onBus: 0)
+        player?.stop()
         engine?.stop()
         engine = nil
         player = nil
+    }
+    /// A new engine, going on where the last one was cut off.
+    private func renew() {
+        if played < track.count { restarts += 1 }
+        silence()
+        prepare()
+    }
+    /// The call is over.
+    func finish() {
+        stop("call over")
+        silence()
     }
 
     func say(_ text: String) {
         guard SpeechChoice.aloud else { return }
         prepare()
-        if !systemSpeech && (engine?.isRunning != true || player?.isPlaying != true) {
-            begin(systemSpeech: true)
-        }
         // An answer that grew carries on. A new one replaces the old.
         let more = speaking && !voiced.isEmpty && text.hasPrefix(voiced)
         let words = (more ? String(text.dropFirst(voiced.count)) : text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !words.isEmpty else { return }
         turn?.cancel()
-        if !more { hush() }
+        if !more { hush("new answer") }
         // A system-managed voice may be using a different output route.
         let inEar = !systemSpeech && Self.inEar, open = inEar || SpeechChoice.open
         feedRef.withLock { $0 = !inEar }
@@ -132,7 +172,8 @@ import os
         // Skydive deaf for the rest of the call.
         turn = Task { [weak self] in
             guard let self else { return }
-            let start = now, language = Self.language(of: words)
+            let start = now, language = Self.language(of: words), before = track.count
+            began = start
             var better = false, thought = 0.0, held = [Float]()
             // Plays while the rest is still being made.
             @MainActor func out() {
@@ -140,7 +181,8 @@ import os
                 play(held)
                 held = []
             }
-            if !systemSpeech, ThermalEnvelope.shared.policy.allowNeuralTTS,
+            var whole = true
+            if !systemSpeech, engine != nil, ThermalEnvelope.shared.policy.allowNeuralTTS,
                let pieces = await BetterVoice.shared.sound(for: words, language: language) {
                 do {
                     for try await piece in pieces {
@@ -149,42 +191,92 @@ import os
                         // Buffer 160 ms first so playback starts briskly without stuttering.
                         if better || held.count >= 3_840 { out() }
                     }
-                } catch {}
+                } catch { whole = false }
                 guard !Task.isCancelled else { return }
                 if !held.isEmpty { out() }
             }
             guard !Task.isCancelled else { return }
+            voiced = text
             if !better {
                 thought = now - start
-                let utterance = AVSpeechUtterance(string: words)
-                utterance.voice = voice(for: language)
-                synthesizer.speak(utterance)
+                read(words, language)
             }
-            voiced = text
             // Longer than any voice needs, in case one never says it is done.
-            let limit = max(until, now + 3 + 0.3 * Double(text.count))
-            repeat { do { try await Task.sleep(for: .milliseconds(80)) } catch { return } }
-                while now - start < thought + 0.5 || (speaking && now < limit)
+            let limit = now + 5 + 0.3 * Double(text.count) + Double(track.count - played) / Self.sound.sampleRate
+            var last = played, moved = now
+            repeat {
+                do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+                if played != last { last = played; moved = now }
+                // The engine can claim to run and play nothing. Headphones may take a moment.
+                guard played < track.count, now - moved > 1.2 else { continue }
+                moved = now
+                if restarts < 3 { renew() }
+                if restarts >= 3 || engine == nil {
+                    let left = Self.left(of: words, after: played - before)
+                    silence()
+                    track = []
+                    heard.withLock { $0.samples = 0 }
+                    read(left, language)
+                    whole = true
+                }
+            } while now - start < thought + 0.5 || (speaking && now < limit)
+            // The better voice gave up halfway, so the phone's own reads the rest.
+            if better, !whole {
+                let left = Self.left(of: words, after: track.count - before)
+                if left.count > 12 {
+                    read(left, language)
+                    repeat { do { try await Task.sleep(for: .milliseconds(80)) } catch { return } } while synthesizer.isSpeaking && now < limit
+                }
+            }
             // The room still echoes for a moment.
             do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
             feedRef.withLock { $0 = false }
             voiced = ""
+            track = []
+            heard.withLock { $0.samples = 0 }
+            let again = restarts > 0 ? " · output restarted \(restarts)x" : ""
+            restarts = 0
             onSpoken?(String(format: "%.1f s · %@ voice after %d ms · %@ · microphone %@ · %@", now - start - thought, better ? "better" : "basic",
-                             Int(thought * 1000), Self.output, open ? "open" : "paused", microphone.listening()))
+                             Int(thought * 1000), Self.output, open ? "open" : "paused", microphone.listening()) + again)
         }
     }
+    /// The phone's own voice. Without an engine the app's sound may not work
+    /// either, so then iOS plays it by itself. The next answer tries again.
+    private func read(_ words: String, _ language: String) {
+        guard !words.isEmpty else { return }
+        if synthesizer.isSpeaking { synthesizer.stopSpeaking(at: .immediate) }
+        synthesizer = Self.fresh(systemSpeech: systemSpeech || engine == nil)
+        let utterance = AVSpeechUtterance(string: words)
+        utterance.voice = voice(for: language)
+        synthesizer.speak(utterance)
+    }
+    /// About what is still to be said after so much sound. Rather a word twice than one missing.
+    static func left(of words: String, after samples: Int) -> String {
+        let done = Int(Double(max(0, samples)) / sound.sampleRate * 12)
+        guard done > 0 else { return words }
+        guard done < words.count else { return "" }
+        let head = words.prefix(done)
+        guard let space = head.lastIndex(where: \.isWhitespace) else { return words }
+        return words[space...].trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
-    func stop() {
+    /// `why` is a fixed word for the report.
+    func stop(_ why: String = "stopped") {
         turn?.cancel()
         turn = nil
-        hush()
+        hush(why)
         _ = microphone.listening()
     }
-    private func hush() {
+    private func hush(_ why: String) {
         feedRef.withLock { $0 = false }
+        if !voiced.isEmpty { onSpoken?(String(format: "cut off after %.1f s · %@ · %@", now - began, why, Self.output)) }
         voiced = ""
-        if now < until {
-            until = 0
+        let unheard = played < track.count
+        track = []
+        restarts = 0
+        // Stopping also reports the sounds that were never heard.
+        heard.withLock { $0.run += 1; $0.samples = 0 }
+        if unheard {
             player?.stop()
             try? player?.playAudio()
         }
@@ -197,11 +289,25 @@ import os
         }
     }
     private func play(_ sound: [Float]) {
-        guard let player, let buffer = AVAudioPCMBuffer(pcmFormat: Self.sound, frameCapacity: AVAudioFrameCount(sound.count)) else { return }
-        buffer.frameLength = buffer.frameCapacity
-        sound.withUnsafeBufferPointer { buffer.floatChannelData![0].update(from: $0.baseAddress!, count: sound.count) }
-        player.scheduleBuffer(buffer, completionHandler: nil)
-        until = max(until, now) + Double(sound.count) / Self.sound.sampleRate
+        guard !sound.isEmpty else { return }
+        let from = now
+        if played == track.count { heard.withLock { $0.start(at: from) } }
+        track += sound
+        schedule(sound)
+    }
+    /// In short pieces, so that little is repeated when the engine has to restart.
+    private func schedule(_ sound: [Float]) {
+        guard let player else { return }
+        let run = heard.withLock { $0.run }
+        for start in stride(from: 0, to: sound.count, by: 2_400) {
+            let count = min(2_400, sound.count - start)
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: Self.sound, frameCapacity: AVAudioFrameCount(count)) else { return }
+            buffer.frameLength = buffer.frameCapacity
+            sound.withUnsafeBufferPointer { buffer.floatChannelData![0].update(from: $0.baseAddress! + start, count: count) }
+            player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [heard] _ in
+                heard.withLock { if $0.run == run { $0.add(count, at: ProcessInfo.processInfo.systemUptime) } }
+            }
+        }
     }
 
     /// Such as "en". A few words aren't enough to tell, so those are the owner's.

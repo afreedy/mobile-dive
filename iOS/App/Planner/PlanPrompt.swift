@@ -48,7 +48,10 @@ enum PlanPrompt {
         {"do":"open","app":"Settings"}
         {"do":"tap","on":"Appearance","expect":"Dark"}
         {"do":"tap","on":"Dark","expect":{"on":"Dark"}}
-        {"do":"done","text":"Dark mode is on."}\(extra.isEmpty ? "" : "\n\nThe owner added: " + extra)
+        {"do":"done","text":"Dark mode is on."}
+
+        SPEED
+        The owner is watching the phone and waiting. Do not think before you answer: write the first line at once. Each line is checked as it runs and you get a new picture after any surprise, so a sensible first step now beats a perfect plan later. After it, keep writing every step you can already name.\(extra.isEmpty ? "" : "\n\nThe owner added: " + extra)
         """
     }
     static func asked(_ words: String, opened: String? = nil, during: [String] = []) -> String {

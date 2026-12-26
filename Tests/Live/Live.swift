@@ -71,6 +71,8 @@ import XCTest
         case .open(let name):
             guard let id = Self.apps[name.lowercased()] else { return false }
             front = XCUIApplication(bundleIdentifier: id)
+            // On the phone, opening Settings starts at its top page.
+            if name.lowercased() == "settings" { front.terminate() }
             front.activate()
             call.changeView(call.view + 1, after: LinkBox.clock)
         case .tap(let x, let y): at(x, y).tap(); follow()
@@ -96,7 +98,7 @@ import XCTest
         while LinkBox.clock - start < limit, call.busyAt > LinkBox.clock - 0.05 || LinkBox.clock - start < 0.3, fault == nil { try? await Task.sleep(for: .milliseconds(20)) }
         let spent = LinkBox.clock - start
         print("LIVE | \(words) | \(String(format: "%.1f", spent)) s | \((call.counters["pictures"] ?? 0) - before) model turns | \(moves.count) inputs | \(said.joined(separator: " / ")) | \(fault?.message ?? "")")
-        print("LIVE   " + call.timings.suffix(8).joined(separator: ", "))
+        print("LIVE   " + call.timings.suffix(14).joined(separator: ", "))
         for message in call.history.suffix(8) { print("LIVE   " + (message.owner ? "> " : "< ") + message.text.replacingOccurrences(of: "\n", with: "\nLIVE     ")) }
         XCTAssertNil(fault)
         return (spent, said.last ?? "")

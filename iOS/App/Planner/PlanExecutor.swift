@@ -73,7 +73,7 @@ extension PlanPhone {
 
     func run(_ step: PlanStep, next: PlanStep? = nil) async -> Outcome {
         guard phone.alive else { return .held("The phone can't be reached right now.") }
-        let before = phone.now
+        let before = phone.now, shown = step.check == nil ? nil : phone.frame
         if remembered, let check = step.check, step.acts {
             // An app may well open where its owner left it.
             if case .open = step.act {} else if await holds(check) { return .held("The screen already showed \(check.words).") }
@@ -155,6 +155,10 @@ extension PlanPhone {
         case .look, .ask, .answer, .done, .ignore, .hangUp: break
         }
         if let check = step.check {
+            if case .on(let words) = check, case .tap(let target) = step.act, target.words == words,
+               await chosen(words, since: before, shown: shown) {
+                return .did("The screen changed. iOS doesn't say whether \"\(words)\" is on.")
+            }
             var limit = 2.5
             if case .open = step.act { limit = 5 }
             guard await met(check, within: limit, resting: true) else {
@@ -249,6 +253,19 @@ extension PlanPhone {
         }
     }
 
+    /// iOS describes switches, but not every choice, such as a picture with a
+    /// tick below it. Waiting for a state that never comes and asking the model
+    /// again cost seconds. The choice was there, was tapped, and the page is
+    /// another one now that it has come to rest.
+    private func chosen(_ words: String, since: Double, shown: CGImage?) async -> Bool {
+        guard let shown else { return false }
+        await settle(since: since, least: 0.12, most: 1.0, rest: 0.12)
+        guard phone.alive, !Task.isCancelled, !(await holds(.on(words))), let known = await phone.controls(), let after = phone.frame else { return false }
+        let named = known.filter { ScreenFinder.plain($0.words) == ScreenFinder.plain(words) }
+        guard !named.isEmpty, named.allSatisfy({ $0.on == nil }) else { return false }
+        return ScreenPatch.differs(ScreenPatch.outline(shown), ScreenPatch.outline(after))
+    }
+
     // MARK: Acting
 
     private func send(_ gestures: [Gesture], epoch: UInt64? = nil) async -> Bool {
@@ -271,13 +288,13 @@ extension PlanPhone {
         }
         guard let words = target.words else { return .failure(Lost(why: "The screen changed there before the tap. Look at the new screen.")) }
         var start = phone.now, end = start + 2.5
-        var several = 0, asked = false, pages = 0, lifted = false, last = ""
+        var several = 0, asked = false, pages = 0, lifted = false, last = "", looks = 0
         /// The edge of a page, where no wheel or slider is in the way.
         func further(_ far: Double) async -> Bool {
             let from = phone.now
             guard await send([.drag(0.94, 0.72, 0.94, 0.72 - far, 0.25)]) else { return false }
-            await settle(since: from, least: 0.3, most: 1.2)
-            start = phone.now; end = start + 2.5; asked = false
+            await settle(since: from, least: 0.26, most: 1.0, rest: 0.09)
+            start = phone.now; end = start + 2.5; asked = false; looks = 0
             return true
         }
         repeat {
@@ -290,6 +307,11 @@ extension PlanPhone {
             // Tier 1: ~7x faster OCR first.
             var items = await phone.text(fast: true)
             var found = ScreenFinder.find(words, in: items, near: left ? nil : target.spot)
+            var named = words
+            if found == .none, let other = ScreenFinder.renamed(words) {
+                let again = ScreenFinder.find(other, in: items, near: left ? nil : target.spot)
+                if again != .none { found = again; named = other }
+            }
             // Tier 2: If fast OCR missed or saw duplicates, run accurate OCR and
             // iOS accessibility controls in parallel instead of serially.
             if found == .none || several > 0 {
@@ -300,7 +322,9 @@ extension PlanPhone {
                 let controlItems = await known
                 if needControls, controlItems != nil { asked = true }
                 items = accurateItems + (controlItems ?? [])
-                found = ScreenFinder.find(words, in: items, near: left ? nil : target.spot)
+                found = ScreenFinder.find(named, in: items, near: left ? nil : target.spot)
+                if found == .none, let other = ScreenFinder.renamed(words) { found = ScreenFinder.find(other, in: items, near: left ? nil : target.spot) }
+                if found == .none { looks += 1 }
             }
             switch found {
             case .one(let item):
@@ -325,6 +349,8 @@ extension PlanPhone {
                 guard await further(0.42) else { break }
                 continue
             }
+            // Read twice with care on a page at rest, it isn't there. The model can go on sooner.
+            if several == 0, looks >= 2, phone.now - max(phone.changedAt, start) > 0.7 { break }
             await phone.waitFrame(until: min(end, phone.now + 0.06))
         } while phone.now < end && phone.alive && !Task.isCancelled
         return .failure(Lost(why: several > 0 ? "There are \(several) of \"\(words)\" on the screen. Say which with a place on the new picture." : "\"\(words)\" isn't on the screen."))

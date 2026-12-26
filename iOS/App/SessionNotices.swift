@@ -34,7 +34,7 @@ enum SessionStep: Equatable { case failed, success, review }
     func asked() { delivered = nil }
     /// `whole` when it doesn't arrive in pieces, so there is nothing to wait for.
     func answer(_ raw: String, whole: Bool = false) {
-        let value = String(raw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(420))
+        let value = String(raw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2048))
         guard !value.isEmpty else { return }
         recovered()
         guard value != pending else { return }
@@ -109,7 +109,8 @@ extension SessionNotices {
                 key = "answer"
                 let question = value.hasSuffix("?") || value.hasSuffix("？")
                 content.title = question ? "\(Brain.chosen.name) asks" : Brain.chosen.name
-                content.body = value
+                // Only the notification is short. The voice reads all of it.
+                content.body = String(value.prefix(420))
                 content.categoryIdentifier = NoticeDesk.reply
                 if question { desk.asked() }
             case .issue(let message):

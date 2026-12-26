@@ -2,9 +2,9 @@ import FluidAudio
 import Foundation
 
 /// The voices for spoken replies. Phonon speaks English and starts at once, while
-/// it still works on the rest. Paradee has a few other languages. Both offload to
-/// CPU + Apple Neural Engine (`.cpuAndNeuralEngine`), avoiding Metal GPU so they
-/// keep speaking reliably behind other apps with much lower CPU thermal load.
+/// it still works on the rest. Paradee has a few other languages. Both run on the
+/// main processor only, so they keep speaking behind other apps and don't wait for
+/// the text reader on the Neural Engine. It is no slower there, and loads sooner.
 public actor ReplyVoice {
     public static let sampleRate = 24_000.0
     /// Somebody who can read the answers in English.
@@ -28,33 +28,23 @@ public actor ReplyVoice {
     }
 
     private let folder: URL
-    private var phonon = PocketTtsSmallManager(model: .phonon31m, computeUnits: .cpuAndNeuralEngine)
+    private let phonon = PocketTtsSmallManager(model: .phonon31m, computeUnits: .cpuOnly)
     private var paradee: ParadeeManager?
     private var loading: Task<Void, Error>?
     private var warm = Set<String>()
     /// Only for a folder that `VoiceFiles` has filled.
     public init(_ folder: URL) { self.folder = folder }
 
-    /// Loads English on CPU + Neural Engine (falling back to CPU-only if ANE fails)
-    /// and says a word to nobody: the first one is the slow one.
+    /// Loads English and says a word to nobody: the first one is the slow one.
     public func load(_ speaker: String) async throws {
         let first = loading ?? Task { [folder] in
             let path = folder.appending(path: "phonon-31m-en")
-            do {
-                try await self.phonon.load(from: path)
-            } catch {
-                let fallback = PocketTtsSmallManager(model: .phonon31m, computeUnits: .cpuOnly)
-                try await fallback.load(from: path)
-                self.setPhonon(fallback)
-            }
+            try await self.phonon.load(from: path)
         }
         loading = first
         do { try await first.value } catch { loading = nil; throw error }
         guard warm.insert(speaker).inserted else { return }
         for try await _ in try await phonon.synthesizeStreaming(text: "Ready.", voice: speaker) {}
-    }
-    private func setPhonon(_ manager: PocketTtsSmallManager) {
-        phonon = manager
     }
     /// Mono sound at `sampleRate`, a piece at a time. Letting go of it stops the work.
     public func sound(for text: String, language: String, speaker: String) async throws -> AsyncThrowingStream<[Float], Error> {
@@ -73,15 +63,9 @@ public actor ReplyVoice {
         }
         guard let voice = Self.others[language] else { return AsyncThrowingStream { $0.finish() } }
         if paradee == nil {
-            do {
-                let next = ParadeeManager(directory: folder, computeUnits: .cpuAndNeuralEngine)
-                try await next.initialize()
-                paradee = next
-            } catch {
-                let fallback = ParadeeManager(directory: folder, computeUnits: .cpuOnly)
-                try await fallback.initialize()
-                paradee = fallback
-            }
+            let next = ParadeeManager(directory: folder, computeUnits: .cpuOnly)
+            try await next.initialize()
+            paradee = next
         }
         let whole = try await paradee!.synthesize(text: text, voice: voice)
         return AsyncThrowingStream { $0.yield(whole); $0.finish() }

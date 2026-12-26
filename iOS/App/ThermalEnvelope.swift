@@ -41,7 +41,7 @@ final class ThermalEnvelope: @unchecked Sendable {
             switch effective {
             case .nominal:
                 return Policy(
-                    activeCaptureFPS: 15,
+                    activeCaptureFPS: 24,
                     idleCaptureFPS: 2,
                     metalFPS: 60,
                     pauseMetal: false,
@@ -55,7 +55,7 @@ final class ThermalEnvelope: @unchecked Sendable {
                 )
             case .fair:
                 return Policy(
-                    activeCaptureFPS: 10,
+                    activeCaptureFPS: 15,
                     idleCaptureFPS: 1,
                     metalFPS: 30,
                     pauseMetal: false,

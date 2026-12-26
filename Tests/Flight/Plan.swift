@@ -350,6 +350,10 @@ private func item(_ words: String, _ y: Double, x: Double = 0.1, w: Double = 0.4
         // Short 1-3 word interims of Kestrel's own voice must be recognized as echo so TTS never cuts itself off.
         let longReply = Echo("I checked your calendar and you have three meetings tomorrow.", at: 10)
         check(longReply.matchesInterim("I checked") && longReply.matchesInterim("I check") && longReply.matchesInterim("checked your calendar"), "short TTS interim echo filtered")
+        check(longReply.matches("I checked your colander and you have free meetings tomorrow"), "a misheard echo is still an echo")
+        check(!longReply.interrupted(by: "I checked your colander and you have free meetings tomorrow"), "and doesn't cut the answer off")
+        check(longReply.interrupted(by: "open Spotify and play something") && !longReply.interrupted(by: "you have three"), "its owner does")
+        check(longReply.stopped(by: "I checked your calendar and stop") && !longReply.stopped(by: "I checked your calendar") && !Echo("I will stop there.", at: 0).stopped(by: "I will stop"), "stop is heard over an answer")
         check(!longReply.matchesInterim("stop") && !longReply.matchesInterim("wait") && !longReply.matchesInterim("open Spotify right now please"), "steering and distinct user utterances pass")
 
         // Fast swipe flicks in all 4 directions and explicit from/to (duration < 0.15s so HID driver skips braking).

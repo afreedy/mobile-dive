@@ -57,7 +57,7 @@ struct Echo {
     private let until: Double
     init(_ text: String, at now: Double) {
         reply = Steer.words(text)
-        until = now + 3.5 + 0.45 * Double(reply.count)
+        until = now + 3.5 + 0.5 * Double(reply.count)
     }
     func over(at now: Double) -> Bool { now > until }
     func matches(_ heard: String) -> Bool {
@@ -70,7 +70,30 @@ struct Echo {
             for (n, other) in reply.enumerated() { next[n + 1] = word == other ? row[n] + 1 : 0; best = max(best, next[n + 1]) }
             row = next
         }
-        return Double(best) >= Double(heard.count) * 0.8
+        if Double(best) >= Double(heard.count) * 0.8 { return true }
+        // A longer stretch is still the reply with a word or two misheard in the middle.
+        return heard.count >= 6 && Double(inOrder(heard)) >= Double(heard.count) * 0.75
+    }
+    /// How many of these words the reply has too, in the same order.
+    private func inOrder(_ heard: [String]) -> Int {
+        var row = [Int](repeating: 0, count: reply.count + 1)
+        for word in heard {
+            var next = row
+            for (n, other) in reply.enumerated() { next[n + 1] = word == other ? row[n] + 1 : max(row[n + 1], next[n]) }
+            row = next
+        }
+        return row[reply.count]
+    }
+    /// Whether its owner talks over the reply. What was heard grows with a long
+    /// reply, and so do the misheard words in it. Only the newest ones count.
+    func interrupted(by heard: String) -> Bool {
+        let known = Set(reply), newest = Steer.words(heard).suffix(8)
+        let strange = newest.filter { !known.contains($0) }.count
+        return strange >= max(3, (newest.count + 1) / 2)
+    }
+    /// "Stop" said over the reply is written down behind it, as if it were part of it.
+    func stopped(by heard: String) -> Bool {
+        Steer.words(heard).last == "stop" && !reply.contains("stop")
     }
     /// Matches short (1–4 word) interim ASR hypotheses that are prefixes or contiguous
     /// slices of Kestrel's active spoken reply, preventing self-triggered barge-in on

@@ -49,8 +49,9 @@ import Foundation
                     let picked = Self.quick(list)
                     if !picked.isEmpty { resolvedModels[kind] = picked }
                 }
-            } else if kind == .chatGPT {
-                _ = try? await ChatGPTPlanDesk.shared.token()
+            } else {
+                // Asking for the list also signs in and opens the connection, so the first plan needn't wait for either.
+                _ = try? await Self.models(kind, setup, http: http)
             }
         }
     }

@@ -110,6 +110,10 @@ enum ScreenFinder {
             .map { $0.isLetter || $0.isNumber ? String($0) : $0 == "'" || $0 == "\u{2019}" ? "" : " " }.joined()
             .split(separator: " ").joined(separator: " ")
     }
+    /// Models still know a page by the name it had before iOS 27.
+    static func renamed(_ words: String) -> String? {
+        ["display brightness": "Appearance"][plain(words)]
+    }
     /// Reading a picture mixes these up.
     private static func alike(_ text: String) -> String {
         String(text.map { ["0": "o", "1": "l", "i": "l", "|": "l", "5": "s"][$0] ?? $0 })

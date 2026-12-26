@@ -53,7 +53,12 @@ import Foundation
     private func run(_ step: PlanStep, _ hands: PlanExecutor, next: PlanStep? = nil) async -> PlanExecutor.Outcome {
         let told = step.told
         if let told { dive.start(told) }
+        let start = now
         let outcome = await hands.run(step, next: next)
+        // Where the time goes, for the report: the steps here and the model below.
+        counters["stepMS", default: 0] += Int((now - start) * 1000)
+        counters["steps", default: 0] += 1
+        note(Self.kind(step.act) + (step.check == nil ? "" : "+check") + (outcome.fine ? "" : " failed"), since: start)
         if told != nil { dive.end(fine: outcome.fine) }
         return outcome
     }
@@ -197,6 +202,12 @@ import Foundation
     private func listen(_ heard: LocalEars.Words) {
         let words = heard.text
         guard words.contains(where: { $0.isLetter || $0.isNumber }) else { return }
+        spoken.removeAll { $0.over(at: now) }
+        if work == nil, !spoken.isEmpty, spoken.allSatisfy({ $0.stopped(by: words) }) {
+            // The reply stays known, as the rest of it can still be written down.
+            onBargeIn?()
+            return
+        }
         if echoes(words, interim: !heard.final) { counters["echo", default: 0] += heard.final ? 1 : 0; return }
         onHeard?(words)
         guard heard.final else {
@@ -232,10 +243,9 @@ import Foundation
                     return
                 }
             }
-            // Only cut off Kestrel's own spoken reply mid-sentence on a clearly distinct
-            // multi-word utterance (>= 4 non-echo words) so clipped 1–3 word speaker echo
-            // never interrupts Kestrel while it reads its response.
-            if !spoken.isEmpty, words.split(separator: " ").count >= 4 {
+            // A misheard echo has a few odd words too, so only several that Kestrel
+            // didn't say cut off its answer. A whole sentence from its owner always does.
+            if !spoken.isEmpty, spoken.allSatisfy({ $0.interrupted(by: words) }) {
                 spoken.removeAll()
                 onBargeIn?()
             }
@@ -448,7 +458,7 @@ import Foundation
         early = nil
         let expected = history.last?.owner == true ? history.count + 1 : history.count
         guard kept.words == Self.plain(words), kept.known == expected,
-              let ready = await kept.prepared.value else { kept.cancel(); return nil }
+              let ready = await kept.prepared.value else { counters["earlyMissed", default: 0] += 1; kept.cancel(); return nil }
         counters["earlyUsed", default: 0] += 1
         note("early saved", since: kept.startedAt)
         return ready
@@ -625,7 +635,12 @@ import Foundation
             var trace: Trace = [], wrote = [String](), first = 0.0, stop = false, whole = false, stray = ""
             func act(_ raw: String, nextRaw: String?) async {
                 guard !stop, !Task.isCancelled else { return }
-                if first == 0 { first = now; note("first step", since: asking) }
+                if first == 0 {
+                    first = now
+                    note("first step", since: asking)
+                    counters["modelMS", default: 0] += Int((now - asking) * 1000)
+                    counters["turns", default: 0] += 1
+                }
                 wrote.append(raw)
                 let step: PlanStep
                 do { step = try PlanStep.read(raw) } catch {
